@@ -15,8 +15,9 @@
     ];
 
     aspects.base.persistence.homePaths = [
+      ".config/Logseq"
       ".local/share/logseq"
-      ".config/Logseq/"
+      ".logseq"
     ];
   };
 }
