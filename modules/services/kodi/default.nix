@@ -191,6 +191,13 @@ in
       };
     };
 
+    # greetd runs initial_session only while /run/greetd.run is absent (it uses
+    # that runfile to tell a first start after boot from a restart), so a plain
+    # `systemctl restart greetd` would land on the agreety greeter instead of
+    # kodi. Drop the runfile on every start.
+    systemd.services.greetd.serviceConfig.ExecStartPre =
+      "${lib.getExe' pkgs.coreutils "rm"} -f /run/greetd.run";
+
     networking.firewall = lib.mkIf cfg.openFirewall {
       allowedTCPPorts = [
         8088 # HTTP interface

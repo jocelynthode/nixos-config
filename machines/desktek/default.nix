@@ -21,6 +21,7 @@
     };
     games = {
       enable = true;
+      little-genius.enable = true;
       sunshine.enable = true;
     };
     graphical = {

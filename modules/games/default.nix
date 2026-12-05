@@ -18,6 +18,7 @@
           bottles.enable = lib.mkDefault true;
           discord.enable = lib.mkDefault true;
           gamemode.enable = lib.mkDefault true;
+          little-genius.enable = lib.mkDefault false;
           lutris.enable = lib.mkDefault true;
           mumble.enable = lib.mkDefault true;
           ryujinx.enable = lib.mkDefault false;
