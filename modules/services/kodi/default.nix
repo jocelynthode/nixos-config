@@ -107,6 +107,31 @@ let
     });
 
   kodiPkg = if cfg.plugins == [ ] then kodi-gbm else kodi-gbm.withPackages (_: cfg.plugins);
+
+  # Ensure kodi starts after power to tv is on
+  kodiSession = pkgs.writeShellScript "kodi-session" ''
+    PATH=${lib.makeBinPath [ pkgs.coreutils ]}
+    set -u
+
+    display_connected() {
+      for status in /sys/class/drm/card*-*/status; do
+        [ -r "$status" ] || continue
+        [ "$(<"$status")" = connected ] && return 0
+      done
+      return 1
+    }
+
+    while true; do
+      if ! display_connected; then
+        echo "kodi-session: no connected display, waiting"
+        until display_connected; do sleep 2; done
+        echo "kodi-session: display connected"
+      fi
+      ${kodiPkg}/bin/kodi-standalone
+      echo "kodi-session: kodi exited ($?), restarting in 5s"
+      sleep 5
+    done
+  '';
 in
 {
   options.aspects.services.kodi = {
@@ -157,7 +182,7 @@ in
       enable = true;
       settings = {
         initial_session = {
-          command = "${kodiPkg}/bin/kodi-standalone";
+          command = "${kodiSession}";
           user = "kodi";
         };
         default_session = {
