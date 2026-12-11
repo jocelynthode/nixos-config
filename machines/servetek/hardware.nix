@@ -38,7 +38,7 @@
       enable = true;
     };
     bluetooth = {
-      enable = false;
+      enable = lib.mkForce false;
       powerOnBoot = false;
     };
     sensor = {
