@@ -17,7 +17,7 @@
   webkitgtk_4_1,
 }:
 let
-  version = "0.9.6-hotfix.5";
+  version = "0.9.6-hotfix.7";
 in
 stdenv.mkDerivation {
   pname = "little-genius";
@@ -27,7 +27,7 @@ stdenv.mkDerivation {
   # cairo/gtk3/libsoup/webkitgtk from nixpkgs instead.
   src = fetchurl {
     url = "https://api.avakot.org/lg/dl/deb/${version}";
-    hash = "sha256-NrJGfOOs4d3AEq4iJYEyLBZOYPG9tdBSz6h+xnhaCPo=";
+    hash = "sha256-IWrIxc4evqrPTge0zDXUrLAmJhClGULr1HMcDxodEKY=";
   };
 
   nativeBuildInputs = [
@@ -68,6 +68,9 @@ stdenv.mkDerivation {
     gappsWrapperArgs+=(
       # The Wayland backend crashes the WebKit view (tauri-apps/tauri#8541).
       --set-default GDK_BACKEND x11
+      # The app otherwise disables WebKit's DMA-BUF renderer itself, which costs
+      # a full-window copy per frame and pins a core while the UI is on screen.
+      --set-default WEBKIT_DISABLE_DMABUF_RENDERER 0
     )
   '';
 
