@@ -98,14 +98,26 @@
             ];
           };
           # For initially solving DoH/DoT Requests when no system Resolver is available.
-          bootstrapDns = {
-            upstream = "https://dns.mullvad.net/dns-query";
-            # mullvad + dns4all
-            ips = [
-              "194.242.2.2"
-              "194.0.5.3"
-            ];
-          };
+          bootstrapDns = [
+            {
+              upstream = "https://dns.quad9.net/dns-query";
+              ips = [
+                "9.9.9.9"
+                "149.112.112.112"
+              ];
+            }
+            {
+              upstream = "https://doh.dns4all.eu/dns-query";
+              ips = [ "194.0.5.3" ];
+            }
+            {
+              upstream = "https://dns.mullvad.net/dns-query";
+              ips = [ "194.242.2.2" ];
+            }
+            {
+              upstream = "tcp+udp:1.1.1.1";
+            }
+          ];
           blocking = {
             blockType = "zeroIP";
             blockTTL = "30m";
