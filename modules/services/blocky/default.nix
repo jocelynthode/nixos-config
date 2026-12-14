@@ -64,6 +64,7 @@
           locations = {
             "/dns-query" = {
               proxyPass = "https://127.0.0.1:4443/dns-query";
+              extraConfig = "access_log off;";
             };
           };
         };
@@ -115,7 +116,7 @@
               ips = [ "194.242.2.2" ];
             }
             {
-              upstream = "tcp+udp:1.1.1.1";
+              upstream = "https://1.1.1.1/dns-query";
             }
           ];
           blocking = {
