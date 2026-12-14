@@ -91,7 +91,6 @@
           };
           upstreams.groups = {
             default = [
-              "https://dns.mullvad.net/dns-query"
               "https://ns0.fdn.fr/dns-query"
               "https://ns1.fdn.fr/dns-query"
               "https://doh.dns4all.eu/dns-query"
@@ -110,10 +109,6 @@
             {
               upstream = "https://doh.dns4all.eu/dns-query";
               ips = [ "194.0.5.3" ];
-            }
-            {
-              upstream = "https://dns.mullvad.net/dns-query";
-              ips = [ "194.242.2.2" ];
             }
             {
               upstream = "https://1.1.1.1/dns-query";
