@@ -17,6 +17,7 @@
         ollama.enable = true;
         opencode.enable = false;
         pi.enable = true;
+        dsh.enable = true;
       };
     };
     games = {
