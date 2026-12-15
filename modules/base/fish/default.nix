@@ -20,6 +20,7 @@ let
         n = "nvim";
         gst = "git status";
         asr = "atuin scripts run";
+        dshn = "nono-dsh";
       };
       shellInit = ''
         set -U fish_greeting

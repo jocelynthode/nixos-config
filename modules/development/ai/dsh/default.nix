@@ -63,6 +63,89 @@ let
   mcpPatch = [
     { insert = mcpRows; }
   ];
+
+  approvalDir = "/home/jocelyn/.config/nono/approval-ui";
+
+  nonoApprovalPatch = (pkgs.formats.yaml { }).generate "dsh-nono-approval.patch.yml" [
+    {
+      id = "dsh-tui-webserver";
+      config = {
+        host = "127.0.0.1";
+        port = 17321;
+      };
+    }
+    {
+      insert = [
+        {
+          id = "nono-approval-bridge";
+          name = "${pkgs.dsh-tui-nono-approval}/share/dsh-tui-nono-approval/index.js";
+          config = {
+            socketPath = "${approvalDir}/tui.sock";
+          };
+        }
+      ];
+    }
+  ];
+
+  nonoDsh = pkgs.writeShellApplication {
+    name = "nono-dsh";
+    runtimeInputs = with pkgs; [ coreutils ];
+    text = ''
+      approval_dir="${approvalDir}"
+      webhook_socket="$approval_dir/webhook.sock"
+      ui_socket="$approval_dir/tui.sock"
+      log_file="$approval_dir/bridge.log"
+
+      mkdir -p "$approval_dir"
+      chmod 700 "$approval_dir"
+
+      ${pkgs.nono-approval-bridge}/bin/nono-approval-bridge \
+        --webhook-socket "$webhook_socket" \
+        --ui-socket "$ui_socket" \
+        --log-file "$log_file" &
+      bridge_pid=$!
+      bridge_ready=0
+
+      cleanup() {
+        status=$?
+        trap - EXIT INT TERM HUP
+        kill "$bridge_pid" 2>/dev/null || true
+        wait "$bridge_pid" 2>/dev/null || true
+        if [ "$bridge_ready" -eq 1 ]; then
+          rm -f "$webhook_socket" "$ui_socket"
+        fi
+        exit "$status"
+      }
+      trap cleanup EXIT INT TERM HUP
+
+      for _ in $(seq 1 60); do
+        if ! kill -0 "$bridge_pid" 2>/dev/null; then
+          echo "nono-dsh: approval bridge failed to start; see $log_file" >&2
+          exit 1
+        fi
+        if [ -S "$webhook_socket" ] && [ -S "$ui_socket" ]; then
+          bridge_ready=1
+          break
+        fi
+        sleep 0.05
+      done
+
+      if [ "$bridge_ready" -ne 1 ]; then
+        echo "nono-dsh: approval bridge sockets not ready; see $log_file" >&2
+        exit 1
+      fi
+
+      ${pkgs.nono}/bin/nono run \
+        --silent \
+        --profile dsh \
+        --allow-cwd \
+        --no-approval-view \
+        -- \
+        ${pkgs.deepseek-harness}/bin/dsh tui \
+        --patch ${nonoApprovalPatch} \
+        "$@"
+    '';
+  };
 in
 {
   options.aspects.development.ai.dsh.enable = lib.mkEnableOption "dsh";
@@ -88,8 +171,9 @@ in
     ];
 
     home-manager.users.jocelyn = _: {
-      home.packages = with pkgs; [
-        deepseek-harness
+      home.packages = [
+        pkgs.deepseek-harness
+        nonoDsh
       ];
 
       home.file.".dsh/cordis.patch.yml" = lib.mkIf (mcpRows != [ ]) {
