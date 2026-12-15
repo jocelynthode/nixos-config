@@ -1,6 +1,7 @@
 {
   imports = [
     ./claude
+    ./dsh
     ./gemini
     ./mcp
     ./nono

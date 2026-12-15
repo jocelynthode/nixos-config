@@ -15,6 +15,7 @@ _: {
     development = {
       enable = true;
       ai = {
+        dsh.enable = true;
         opencode.enable = false;
         pi.enable = true;
       };
