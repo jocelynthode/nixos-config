@@ -65,7 +65,7 @@
 
     services.nginx.virtualHosts = {
       "request.tekila.ovh" = {
-        http2 = false; # CVE-2026-123007
+        http2 = true;
         forceSSL = true;
         enableACME = true;
         locations = {
@@ -76,7 +76,7 @@
         };
       };
       "stream.tekila.ovh" = {
-        http2 = false; # CVE-2026-123007
+        http2 = true;
         forceSSL = true;
         enableACME = true;
         locations = {

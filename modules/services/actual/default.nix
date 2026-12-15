@@ -50,7 +50,7 @@
 
     services.nginx.virtualHosts = {
       "budget.tekila.ovh" = {
-        http2 = false; # CVE-2026-123007
+        http2 = true;
         forceSSL = true;
         enableACME = true;
         locations = {

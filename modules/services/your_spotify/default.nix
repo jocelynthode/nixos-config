@@ -34,7 +34,7 @@
     ];
 
     services.nginx.virtualHosts."spotify.tekila.ovh" = {
-      http2 = false; # CVE-2026-123007
+      http2 = true;
       forceSSL = true;
       enableACME = true;
       extraConfig = ''
