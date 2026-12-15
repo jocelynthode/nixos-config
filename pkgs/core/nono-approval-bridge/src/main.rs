@@ -1,9 +1,9 @@
-use std::collections::{BTreeMap, HashMap};
+use rustix::net::sockopt::socket_peercred;
+use serde_json::{json, Value};
+use std::collections::HashMap;
 use std::env;
-use std::ffi::c_void;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Write};
-use std::os::fd::AsRawFd;
 use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
@@ -15,341 +15,11 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 const MAX_BODY_BYTES: usize = 256 * 1024;
 const MAX_UI_LINE_BYTES: usize = 256 * 1024;
 const MAX_HEADER_LINE_BYTES: usize = 8192;
+const MAX_HEADER_BYTES: usize = 64 * 1024;
 const DEFAULT_WEBHOOK_TIMEOUT_SECS: f64 = 60.0;
 const HEADER_TIMEOUT_SECS: &str = "x-nono-timeout-secs";
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
-
-#[derive(Clone, Debug)]
-enum Json {
-    Null,
-    Bool(bool),
-    Num(String),
-    Str(String),
-    Arr(Vec<Json>),
-    Obj(BTreeMap<String, Json>),
-}
-
-impl Json {
-    fn get(&self, key: &str) -> Option<&Json> {
-        match self {
-            Json::Obj(map) => map.get(key),
-            _ => None,
-        }
-    }
-
-    fn as_str(&self) -> Option<&str> {
-        match self {
-            Json::Str(value) => Some(value),
-            _ => None,
-        }
-    }
-
-    fn to_json(&self) -> String {
-        let mut out = String::new();
-        write_json(self, &mut out);
-        out
-    }
-}
-
-fn write_json(value: &Json, out: &mut String) {
-    match value {
-        Json::Null => out.push_str("null"),
-        Json::Bool(true) => out.push_str("true"),
-        Json::Bool(false) => out.push_str("false"),
-        Json::Num(raw) => out.push_str(raw),
-        Json::Str(text) => {
-            out.push('"');
-            for ch in text.chars() {
-                match ch {
-                    '"' => out.push_str("\\\""),
-                    '\\' => out.push_str("\\\\"),
-                    '\n' => out.push_str("\\n"),
-                    '\r' => out.push_str("\\r"),
-                    '\t' => out.push_str("\\t"),
-                    '\u{08}' => out.push_str("\\b"),
-                    '\u{0c}' => out.push_str("\\f"),
-                    ch if (ch as u32) < 0x20 => {
-                        out.push_str(&format!("\\u{:04x}", ch as u32));
-                    }
-                    ch => out.push(ch),
-                }
-            }
-            out.push('"');
-        }
-        Json::Arr(items) => {
-            out.push('[');
-            for (index, item) in items.iter().enumerate() {
-                if index > 0 {
-                    out.push(',');
-                }
-                write_json(item, out);
-            }
-            out.push(']');
-        }
-        Json::Obj(map) => {
-            out.push('{');
-            for (index, (key, value)) in map.iter().enumerate() {
-                if index > 0 {
-                    out.push(',');
-                }
-                write_json(&Json::Str(key.clone()), out);
-                out.push(':');
-                write_json(value, out);
-            }
-            out.push('}');
-        }
-    }
-}
-
-struct JsonParser<'a> {
-    bytes: &'a [u8],
-    pos: usize,
-    depth: usize,
-}
-
-impl<'a> JsonParser<'a> {
-    fn new(text: &'a str) -> Self {
-        Self {
-            bytes: text.as_bytes(),
-            pos: 0,
-            depth: 0,
-        }
-    }
-
-    fn parse(mut self) -> Result<Json, String> {
-        self.skip_ws();
-        let value = self.parse_value()?;
-        self.skip_ws();
-        if self.pos != self.bytes.len() {
-            return Err("trailing data after JSON value".to_string());
-        }
-        Ok(value)
-    }
-
-    fn skip_ws(&mut self) {
-        while self.pos < self.bytes.len() {
-            match self.bytes[self.pos] {
-                b' ' | b'\t' | b'\r' | b'\n' => self.pos += 1,
-                _ => break,
-            }
-        }
-    }
-
-    fn peek(&self) -> Option<u8> {
-        self.bytes.get(self.pos).copied()
-    }
-
-    fn next(&mut self) -> Option<u8> {
-        let byte = self.peek()?;
-        self.pos += 1;
-        Some(byte)
-    }
-
-    fn parse_value(&mut self) -> Result<Json, String> {
-        if self.depth > 64 {
-            return Err("JSON nesting too deep".to_string());
-        }
-        self.skip_ws();
-        match self.peek() {
-            Some(b'{') => self.parse_object(),
-            Some(b'[') => self.parse_array(),
-            Some(b'"') => Ok(Json::Str(self.parse_string()?)),
-            Some(b't') => {
-                self.expect_literal(b"true")?;
-                Ok(Json::Bool(true))
-            }
-            Some(b'f') => {
-                self.expect_literal(b"false")?;
-                Ok(Json::Bool(false))
-            }
-            Some(b'n') => {
-                self.expect_literal(b"null")?;
-                Ok(Json::Null)
-            }
-            Some(b'-' | b'0'..=b'9') => self.parse_number(),
-            _ => Err("unexpected JSON value".to_string()),
-        }
-    }
-
-    fn expect_literal(&mut self, literal: &[u8]) -> Result<(), String> {
-        if self.bytes.get(self.pos..self.pos + literal.len()) == Some(literal) {
-            self.pos += literal.len();
-            Ok(())
-        } else {
-            Err("invalid JSON literal".to_string())
-        }
-    }
-
-    fn parse_object(&mut self) -> Result<Json, String> {
-        self.depth += 1;
-        self.next();
-        let mut map = BTreeMap::new();
-        self.skip_ws();
-        if self.peek() == Some(b'}') {
-            self.next();
-            self.depth -= 1;
-            return Ok(Json::Obj(map));
-        }
-        loop {
-            self.skip_ws();
-            if self.peek() != Some(b'"') {
-                return Err("expected object key".to_string());
-            }
-            let key = self.parse_string()?;
-            self.skip_ws();
-            if self.next() != Some(b':') {
-                return Err("expected ':' after object key".to_string());
-            }
-            let value = self.parse_value()?;
-            map.insert(key, value);
-            self.skip_ws();
-            match self.next() {
-                Some(b',') => continue,
-                Some(b'}') => break,
-                _ => return Err("expected ',' or '}' in object".to_string()),
-            }
-        }
-        self.depth -= 1;
-        Ok(Json::Obj(map))
-    }
-
-    fn parse_array(&mut self) -> Result<Json, String> {
-        self.depth += 1;
-        self.next();
-        let mut items = Vec::new();
-        self.skip_ws();
-        if self.peek() == Some(b']') {
-            self.next();
-            self.depth -= 1;
-            return Ok(Json::Arr(items));
-        }
-        loop {
-            let value = self.parse_value()?;
-            items.push(value);
-            self.skip_ws();
-            match self.next() {
-                Some(b',') => continue,
-                Some(b']') => break,
-                _ => return Err("expected ',' or ']' in array".to_string()),
-            }
-        }
-        self.depth -= 1;
-        Ok(Json::Arr(items))
-    }
-
-    fn parse_hex4(&mut self) -> Result<u16, String> {
-        let mut value: u16 = 0;
-        for _ in 0..4 {
-            let byte = self
-                .next()
-                .ok_or_else(|| "truncated unicode escape".to_string())?;
-            let digit = match byte {
-                b'0'..=b'9' => (byte - b'0') as u16,
-                b'a'..=b'f' => (byte - b'a' + 10) as u16,
-                b'A'..=b'F' => (byte - b'A' + 10) as u16,
-                _ => return Err("invalid unicode escape".to_string()),
-            };
-            value = (value << 4) | digit;
-        }
-        Ok(value)
-    }
-
-    fn parse_string(&mut self) -> Result<String, String> {
-        if self.next() != Some(b'"') {
-            return Err("expected string".to_string());
-        }
-        let mut bytes_out: Vec<u8> = Vec::new();
-        loop {
-            let byte = self
-                .next()
-                .ok_or_else(|| "unterminated string".to_string())?;
-            match byte {
-                b'"' => break,
-                b'\\' => {
-                    let escape = self.next().ok_or_else(|| "truncated escape".to_string())?;
-                    match escape {
-                        b'"' => bytes_out.push(b'"'),
-                        b'\\' => bytes_out.push(b'\\'),
-                        b'/' => bytes_out.push(b'/'),
-                        b'b' => bytes_out.push(0x08),
-                        b'f' => bytes_out.push(0x0c),
-                        b'n' => bytes_out.push(b'\n'),
-                        b'r' => bytes_out.push(b'\r'),
-                        b't' => bytes_out.push(b'\t'),
-                        b'u' => {
-                            let code = self.parse_hex4()?;
-                            let code_u32 = if (0xD800..=0xDBFF).contains(&code) {
-                                if self.bytes.get(self.pos..self.pos + 2) == Some(b"\\u") {
-                                    self.pos += 2;
-                                    let low = self.parse_hex4()?;
-                                    if (0xDC00..=0xDFFF).contains(&low) {
-                                        0x10000
-                                            + (((code as u32 - 0xD800) << 10)
-                                                | (low as u32 - 0xDC00))
-                                    } else {
-                                        0xFFFD
-                                    }
-                                } else {
-                                    0xFFFD
-                                }
-                            } else if (0xDC00..=0xDFFF).contains(&code) {
-                                0xFFFD
-                            } else {
-                                code as u32
-                            };
-                            let ch = char::from_u32(code_u32).unwrap_or('\u{FFFD}');
-                            let mut buf = [0u8; 4];
-                            bytes_out.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
-                        }
-                        _ => return Err("invalid escape".to_string()),
-                    }
-                }
-                0x00..=0x1f => return Err("control character in string".to_string()),
-                _ => bytes_out.push(byte),
-            }
-        }
-        String::from_utf8(bytes_out).map_err(|_| "invalid UTF-8 in string".to_string())
-    }
-
-    fn parse_number(&mut self) -> Result<Json, String> {
-        let start = self.pos;
-        if self.peek() == Some(b'-') {
-            self.next();
-        }
-        let mut digits = 0;
-        while matches!(self.peek(), Some(b'0'..=b'9')) {
-            self.next();
-            digits += 1;
-        }
-        if self.peek() == Some(b'.') {
-            self.next();
-            while matches!(self.peek(), Some(b'0'..=b'9')) {
-                self.next();
-                digits += 1;
-            }
-        }
-        if matches!(self.peek(), Some(b'e' | b'E')) {
-            self.next();
-            if matches!(self.peek(), Some(b'+' | b'-')) {
-                self.next();
-            }
-            while matches!(self.peek(), Some(b'0'..=b'9')) {
-                self.next();
-            }
-        }
-        if digits == 0 {
-            return Err("invalid number".to_string());
-        }
-        let raw = std::str::from_utf8(&self.bytes[start..self.pos])
-            .map_err(|_| "invalid number".to_string())?;
-        Ok(Json::Num(raw.to_string()))
-    }
-}
-
-fn parse_json(text: &str) -> Result<Json, String> {
-    JsonParser::new(text).parse()
-}
 
 fn sanitize(text: &str, limit: usize) -> String {
     let mut out = String::new();
@@ -415,27 +85,12 @@ enum Decision {
 impl Decision {
     fn to_response(&self) -> String {
         match self {
-            Decision::Granted => Json::Obj(BTreeMap::from([(
-                "decision".to_string(),
-                Json::Str("granted".to_string()),
-            )]))
-            .to_json(),
-            Decision::GrantedForSession => Json::Obj(BTreeMap::from([(
-                "decision".to_string(),
-                Json::Str("granted_session".to_string()),
-            )]))
-            .to_json(),
-            Decision::Denied(reason) => Json::Obj(BTreeMap::from([
-                ("decision".to_string(), Json::Str("denied".to_string())),
-                ("reason".to_string(), Json::Str(reason.clone())),
-            ]))
-            .to_json(),
-            Decision::DeniedForSession => Json::Obj(BTreeMap::from([(
-                "decision".to_string(),
-                Json::Str("denied_session".to_string()),
-            )]))
-            .to_json(),
+            Decision::Granted => json!({ "decision": "granted" }),
+            Decision::GrantedForSession => json!({ "decision": "granted_session" }),
+            Decision::Denied(reason) => json!({ "decision": "denied", "reason": reason }),
+            Decision::DeniedForSession => json!({ "decision": "denied_session" }),
         }
+        .to_string()
     }
 }
 
@@ -557,15 +212,15 @@ fn send_line(writer: &Arc<Mutex<UnixStream>>, payload: &str) -> bool {
     stream.write_all(&line).is_ok() && stream.flush().is_ok()
 }
 
-fn request_approval(shared: &Arc<Shared>, backend: &str, request: Json, budget: f64) -> Decision {
+fn request_approval(shared: &Arc<Shared>, backend: &str, request: Value, budget: f64) -> Decision {
     let request_id = next_id();
     let kind = request
         .get("capability_type")
-        .and_then(Json::as_str)
+        .and_then(Value::as_str)
         .unwrap_or("unknown");
     let session = request
         .get("session_id")
-        .and_then(Json::as_str)
+        .and_then(Value::as_str)
         .unwrap_or("?");
     let summary = sanitize(&format!("{kind} backend={backend} session={session}"), 200);
 
@@ -600,17 +255,14 @@ fn request_approval(shared: &Arc<Shared>, backend: &str, request: Json, budget: 
     };
 
     let ui_timeout = (budget - 0.5).max(0.2);
-    let payload = Json::Obj(BTreeMap::from([
-        ("type".to_string(), Json::Str("approval".to_string())),
-        ("id".to_string(), Json::Str(request_id.clone())),
-        ("request".to_string(), request),
-        ("backend".to_string(), Json::Str(backend.to_string())),
-        (
-            "timeout_secs".to_string(),
-            Json::Num(format!("{ui_timeout:.3}")),
-        ),
-    ]))
-    .to_json();
+    let payload = json!({
+        "type": "approval",
+        "id": request_id,
+        "request": request,
+        "backend": backend,
+        "timeout_secs": ui_timeout,
+    })
+    .to_string();
     shared
         .logger
         .log(&format!("request {:.8} {summary} -> TUI", request_id));
@@ -725,36 +377,29 @@ fn handle_webhook_inner(stream: &mut UnixStream, shared: &Arc<Shared>) -> Result
         .map_err(|error| format!("clone stream: {error}"))?;
     let mut reader = BufReader::new(read_stream);
 
-    let request_line = match read_line_limited(&mut reader, MAX_HEADER_LINE_BYTES) {
-        Ok(Some(line)) => String::from_utf8_lossy(&line).trim().to_string(),
+    let first_line = match read_line_limited(&mut reader, MAX_HEADER_LINE_BYTES) {
+        Ok(Some(line)) => line,
         Ok(None) => return Ok(()),
         Err(error) => {
             write_http_response(stream, 400, &denied_body("malformed HTTP request"));
             return Err(format!("read request line: {error}"));
         }
     };
-    if request_line.is_empty() {
+    if first_line.iter().all(u8::is_ascii_whitespace) {
         return Ok(());
     }
-    let mut parts = request_line.split_whitespace();
-    let method = parts.next().unwrap_or("");
-    let _path = parts.next().unwrap_or("");
-    if method != "POST" {
-        write_http_response(stream, 405, &denied_body("method not allowed"));
-        return Ok(());
-    }
-
-    let mut headers = HashMap::new();
+    let mut head = first_line;
     loop {
         match read_line_limited(&mut reader, MAX_HEADER_LINE_BYTES) {
             Ok(Some(line)) => {
-                let text = String::from_utf8_lossy(&line);
-                let text = text.trim();
-                if text.is_empty() {
-                    break;
+                let blank = line == b"\n" || line == b"\r\n";
+                head.extend_from_slice(&line);
+                if head.len() > MAX_HEADER_BYTES {
+                    write_http_response(stream, 400, &denied_body("malformed HTTP headers"));
+                    return Ok(());
                 }
-                if let Some((name, value)) = text.split_once(':') {
-                    headers.insert(name.trim().to_ascii_lowercase(), value.trim().to_string());
+                if blank {
+                    break;
                 }
             }
             Ok(None) => {
@@ -767,6 +412,30 @@ fn handle_webhook_inner(stream: &mut UnixStream, shared: &Arc<Shared>) -> Result
             }
         }
     }
+
+    let mut header_slots = [httparse::EMPTY_HEADER; 64];
+    let mut parsed = httparse::Request::new(&mut header_slots);
+    match parsed.parse(&head) {
+        Ok(httparse::Status::Complete(_)) => {}
+        _ => {
+            write_http_response(stream, 400, &denied_body("malformed HTTP request"));
+            return Ok(());
+        }
+    }
+    if parsed.method != Some("POST") {
+        write_http_response(stream, 405, &denied_body("method not allowed"));
+        return Ok(());
+    }
+    let headers: HashMap<String, String> = parsed
+        .headers
+        .iter()
+        .map(|header| {
+            (
+                header.name.to_ascii_lowercase(),
+                String::from_utf8_lossy(header.value).trim().to_string(),
+            )
+        })
+        .collect();
 
     let content_length = match headers.get("content-length") {
         Some(value) => value
@@ -785,9 +454,9 @@ fn handle_webhook_inner(stream: &mut UnixStream, shared: &Arc<Shared>) -> Result
             return Err(format!("read body: {error}"));
         }
     }
-    let envelope = match std::str::from_utf8(&body)
+    let envelope: Value = match std::str::from_utf8(&body)
         .map_err(|error| format!("invalid UTF-8: {error}"))
-        .and_then(parse_json)
+        .and_then(|text| serde_json::from_str(text).map_err(|error| error.to_string()))
     {
         Ok(envelope) => envelope,
         Err(_) => {
@@ -796,7 +465,7 @@ fn handle_webhook_inner(stream: &mut UnixStream, shared: &Arc<Shared>) -> Result
         }
     };
     let request = match envelope.get("request") {
-        Some(Json::Obj(map)) => Json::Obj(map.clone()),
+        Some(Value::Object(map)) => Value::Object(map.clone()),
         _ => {
             write_http_response(stream, 400, &denied_body("malformed approval envelope"));
             return Ok(());
@@ -804,7 +473,7 @@ fn handle_webhook_inner(stream: &mut UnixStream, shared: &Arc<Shared>) -> Result
     };
     let backend = envelope
         .get("backend")
-        .and_then(Json::as_str)
+        .and_then(Value::as_str)
         .unwrap_or("unknown")
         .to_string();
     let timeout = headers
@@ -818,39 +487,9 @@ fn handle_webhook_inner(stream: &mut UnixStream, shared: &Arc<Shared>) -> Result
     Ok(())
 }
 
-#[repr(C)]
-struct UCred {
-    pid: i32,
-    uid: u32,
-    gid: u32,
-}
-
-extern "C" {
-    fn getsockopt(fd: i32, level: i32, optname: i32, optval: *mut c_void, optlen: *mut u32) -> i32;
-}
-
 fn peer_credentials(stream: &UnixStream) -> Result<(i32, u32, u32), String> {
-    const SOL_SOCKET: i32 = 1;
-    const SO_PEERCRED: i32 = 17;
-    let mut cred = UCred {
-        pid: 0,
-        uid: 0,
-        gid: 0,
-    };
-    let mut len = std::mem::size_of::<UCred>() as u32;
-    let result = unsafe {
-        getsockopt(
-            stream.as_raw_fd(),
-            SOL_SOCKET,
-            SO_PEERCRED,
-            (&mut cred as *mut UCred).cast::<c_void>(),
-            &mut len,
-        )
-    };
-    if result != 0 {
-        return Err(format!("getsockopt failed: {}", io::Error::last_os_error()));
-    }
-    Ok((cred.pid, cred.uid, cred.gid))
+    let cred = socket_peercred(stream).map_err(|error| format!("getsockopt failed: {error}"))?;
+    Ok((cred.pid.as_raw_pid(), cred.uid.as_raw(), cred.gid.as_raw()))
 }
 
 fn verify_peer(stream: &UnixStream, mode: PeerMode) -> Result<String, String> {
@@ -901,20 +540,20 @@ fn verify_peer(stream: &UnixStream, mode: PeerMode) -> Result<String, String> {
 }
 
 fn handle_ui_line(shared: &Arc<Shared>, client_id: &str, line: &str) {
-    let message = match parse_json(line) {
+    let message: Value = match serde_json::from_str(line) {
         Ok(message) => message,
         Err(_) => {
             shared.logger.log("ignoring malformed TUI message");
             return;
         }
     };
-    if message.get("type").and_then(Json::as_str) != Some("decision") {
+    if message.get("type").and_then(Value::as_str) != Some("decision") {
         return;
     }
-    let Some(request_id) = message.get("id").and_then(Json::as_str) else {
+    let Some(request_id) = message.get("id").and_then(Value::as_str) else {
         return;
     };
-    let Some(raw_decision) = message.get("decision").and_then(Json::as_str) else {
+    let Some(raw_decision) = message.get("decision").and_then(Value::as_str) else {
         return;
     };
     let decision = match raw_decision {
@@ -923,7 +562,7 @@ fn handle_ui_line(shared: &Arc<Shared>, client_id: &str, line: &str) {
         "deny" => {
             let reason = message
                 .get("reason")
-                .and_then(Json::as_str)
+                .and_then(Value::as_str)
                 .unwrap_or("denied in dsh-tui");
             Decision::Denied(sanitize(reason, 200))
         }
