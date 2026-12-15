@@ -6,6 +6,20 @@
 }:
 let
   mkAuthProxy = import ../nginx/_auth.nix { inherit lib; };
+  # See https://github.com/NixOS/nixpkgs/pull/587352 TODO cleanup
+  esphomePackage = pkgs.buildFHSEnv {
+    name = "esphome-device-builder";
+    inherit (pkgs.esphome-device-builder) meta;
+    runScript = lib.getExe pkgs.esphome-device-builder;
+    targetPkgs =
+      p: with p; [
+        zlib
+        zstd
+        ncurses
+        libusb1
+        udev
+      ];
+  };
 in
 {
   options.aspects.services.home-assistant.enable = lib.mkEnableOption "home-assistant";
@@ -64,6 +78,7 @@ in
     services = {
       esphome = {
         enable = true;
+        package = esphomePackage;
         address = "0.0.0.0";
         openFirewall = true;
       };
