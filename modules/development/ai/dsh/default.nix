@@ -135,15 +135,29 @@ let
         exit 1
       fi
 
+      nono_args=()
+      dsh_args=()
+      seen_separator=0
+      for arg in "$@"; do
+        if [ "$seen_separator" -eq 0 ] && [ "$arg" = "--" ]; then
+          seen_separator=1
+        elif [ "$seen_separator" -eq 0 ]; then
+          nono_args+=("$arg")
+        else
+          dsh_args+=("$arg")
+        fi
+      done
+
       ${pkgs.nono}/bin/nono run \
         --silent \
         --profile dsh \
         --allow-cwd \
         --no-approval-view \
+        "''${nono_args[@]}" \
         -- \
         ${pkgs.deepseek-harness}/bin/dsh tui \
         --patch ${nonoApprovalPatch} \
-        "$@"
+        "''${dsh_args[@]}"
     '';
   };
 in
