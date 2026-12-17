@@ -17,7 +17,7 @@
   webkitgtk_4_1,
 }:
 let
-  version = "0.9.6-hotfix.7";
+  version = "0.9.6-hotfix.9";
 in
 stdenv.mkDerivation {
   pname = "little-genius";
@@ -27,7 +27,7 @@ stdenv.mkDerivation {
   # cairo/gtk3/libsoup/webkitgtk from nixpkgs instead.
   src = fetchurl {
     url = "https://api.avakot.org/lg/dl/deb/${version}";
-    hash = "sha256-IWrIxc4evqrPTge0zDXUrLAmJhClGULr1HMcDxodEKY=";
+    hash = "sha256-VqFbLamRr4Q7QKhLeDCPv6yEimCsdaHhdmvFuxGeCNQ=";
   };
 
   nativeBuildInputs = [
