@@ -1,0 +1,80 @@
+--- a/packages/platform/src/input.ts
++++ b/packages/platform/src/input.ts
+@@ -2,6 +2,7 @@
+ import { gateOnAccessibility } from './native/macos'
+ import { syncGameModifiers } from './native/macos-keys'
+ import { layoutKeycode } from './native/windows-keyboard-layout'
++import { layoutScancode } from './native/x11-keymap'
+ import { createPointerFallback, loadWindowsPointerReaders } from './native/windows-pointer-fallback'
+ import type { InputEvents, InputHook } from './types'
+ 
+@@ -32,8 +33,16 @@
+   keyTap: (key, modifiers) => uIOhook.keyTap(key, modifiers),
+   keyToggle: (key, state) => uIOhook.keyToggle(key, state),
+ }
++const linuxKeys: Pick<InputHook, 'keyTap' | 'keyToggle'> = {
++  keyTap: (key, modifiers) => uIOhook.keyTap(layoutScancode(key), modifiers),
++  keyToggle: (key, state) => uIOhook.keyToggle(layoutScancode(key), state),
++}
+ const keys =
+-  process.platform === 'darwin' ? syncGameModifiers(uiohookKeys, (key) => MODIFIER_KEYS.has(key)) : uiohookKeys
++  process.platform === 'darwin'
++    ? syncGameModifiers(uiohookKeys, (key) => MODIFIER_KEYS.has(key))
++    : process.platform === 'linux'
++      ? linuxKeys
++      : uiohookKeys
+ 
+ const pointerReaders = loadWindowsPointerReaders()
+ const pointerFallback = pointerReaders
+--- a/packages/platform/src/native/x11-keymap.ts
++++ b/packages/platform/src/native/x11-keymap.ts
+@@ -0,0 +1,49 @@
++import koffi from 'koffi'
++import { UiohookKey } from 'uiohook-napi'
++
++const KEYSYM_BY_SCANCODE = new Map<number, number>()
++for (const name of 'ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789') {
++  const code = (UiohookKey as unknown as Record<string, number>)[name]
++  if (typeof code === 'number') KEYSYM_BY_SCANCODE.set(code, name.toLowerCase().charCodeAt(0))
++}
++
++function bind() {
++  const x11 = koffi.load('libX11.so.6')
++  return {
++    openDisplay: x11.func('void *XOpenDisplay(const char *display_name)'),
++    keycodeToKeysym: x11.func('uint64_t XkbKeycodeToKeysym(void *display, uint8_t keycode, int group, int level)'),
++    getState: x11.func('int XkbGetState(void *display, uint32_t device_spec, void *state)'),
++  }
++}
++
++type Bindings = ReturnType<typeof bind>
++
++let bindings: Bindings | undefined
++let display: unknown = null
++const state = Buffer.alloc(32)
++
++function connection(): { x: Bindings; d: unknown } | null {
++  if (process.platform !== 'linux' || !process.env.DISPLAY) return null
++  try {
++    bindings ??= bind()
++    if (!display) display = bindings.openDisplay(null)
++    return display ? { x: bindings, d: display } : null
++  } catch {
++    return null
++  }
++}
++
++export function layoutScancode(scancode: number): number {
++  const keysym = KEYSYM_BY_SCANCODE.get(scancode)
++  if (!keysym) return scancode
++  const c = connection()
++  if (!c) return scancode
++  try {
++    c.x.getState(c.d, 0x0100, state)
++    const group = state.readUInt8(0)
++    for (let keycode = 8; keycode < 128; keycode++) {
++      if (Number(c.x.keycodeToKeysym(c.d, keycode, group, 0)) === keysym) return keycode - 8
++    }
++  } catch {}
++  return scancode
++}

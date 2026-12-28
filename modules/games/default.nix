@@ -22,6 +22,7 @@
           lutris.enable = lib.mkDefault true;
           mumble.enable = lib.mkDefault true;
           ryujinx.enable = lib.mkDefault false;
+          scalpel-poe.enable = lib.mkDefault false;
           steam.enable = lib.mkDefault true;
           sunshine.enable = lib.mkDefault false;
         };

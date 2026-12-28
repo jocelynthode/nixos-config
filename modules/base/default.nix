@@ -187,6 +187,7 @@
           ];
 
           nixpkgs.config.permittedInsecurePackages = [
+            "electron-32.3.3"
             "electron-39.8.10"
             "electron-36.9.5"
             "jitsi-meet-1.0.8792"

@@ -23,6 +23,7 @@
     games = {
       enable = true;
       little-genius.enable = true;
+      scalpel-poe.enable = true;
       sunshine.enable = true;
     };
     graphical = {

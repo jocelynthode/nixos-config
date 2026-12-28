@@ -1,0 +1,2845 @@
+diff --git a/PLUGINS.md b/PLUGINS.md
+index 4cc4083..1b54bd2 100644
+--- a/PLUGINS.md
++++ b/PLUGINS.md
+@@ -416,13 +416,13 @@ resolves to a raw RGBA frame. It resolves to `null` when PoE is not the focused
+ window - the capture is scoped to the game window and never grabs the rest of the
+ desktop, other apps, or other monitors.
+ 
+-On the Hyprland overlay backend, capture requires `grim` on `PATH`. Scalpel
+-captures the game's logical rectangle directly, without a screen-sharing picker
+-that could take input away from the game. It verifies compositor focus before
+-and after the grab and discards the frame if focus changes. Captures retain up
+-to 2160 pixels of vertical resolution for OCR; always use the returned `scale`
+-when positioning annotations. A missing `grim` or failed capture returns `null`
+-and is logged when `SCALPEL_DEBUG_LOG` is enabled.
++On the Hyprland and niri overlay backends, capture requires `grim` on `PATH`.
++Scalpel captures the game's logical rectangle directly, without a screen-sharing
++picker that could take input away from the game. It verifies compositor focus
++before and after the grab and discards the frame if focus changes. Captures
++retain up to 2160 pixels of vertical resolution for OCR; always use the returned
++`scale` when positioning annotations. A missing `grim` or failed capture
++returns `null` and is logged when `SCALPEL_DEBUG_LOG` is enabled.
+ 
+ ```ts
+ interface GameRect {
+diff --git a/packages/platform/README.md b/packages/platform/README.md
+index 5f22d1c..23325f0 100644
+--- a/packages/platform/README.md
++++ b/packages/platform/README.md
+@@ -18,11 +18,21 @@ first call through any member, not when the facade is imported.
+ | `macos` | electron-overlay-window | Electron `desktopCapturer` | none |
+ | `x11` | electron-overlay-window, overlays linked with `WM_TRANSIENT_FOR` | Electron `desktopCapturer` | none |
+ | `hyprland` | `hyprctl` IPC and the event socket | `grim` | compositor dispatch |
++| `niri` | electron-overlay-window, niri IPC for the focus | `grim` | none |
+ 
+ Hyprland is selected inside a Hyprland session from 0.56 on and needs `grim`
+ on PATH. Other Wayland compositors keep the X11 tracker until they have their
+ own backend.
+ 
++niri is selected inside a niri session, which niri signals through
++`NIRI_SOCKET`. It keeps the X11 tracker for the window geometry - niri reports
++window positions relative to its scrolling layout, never where they sit on
++screen - and asks niri's IPC for what X11 cannot see under a Wayland
++compositor: which window holds the focus and which workspace is on screen.
++Capture uses `grim`, like the Hyprland backend, so it needs the `niri` CLI and
++`grim` on PATH. Overlays are made override-redirect, because niri tiles
++ordinary X11 clients instead of placing them where the app asked.
++
+ ## Startup
+ 
+ `relaunchArgs` tells the app, before any window exists, whether to relaunch
+@@ -62,3 +72,8 @@ unmapping them, routes focus through `windowTracker.focusOverlay()`, and hit
+ tests with `cursor.trackerPoint()`. Keep focus restoration before cursor
+ warping: Hyprland rejects item-targeting warps unless the game is still the
+ active window.
++
++`traits.captureExcludesOverlays` is set when a screen capture leaves the
++app's own windows out of the frame. Windows (`WDA_EXCLUDEFROMCAPTURE`) and
++macOS (`NSWindowSharingNone`) can mark a window as unrecordable; Linux cannot,
++so there a capture takes what is on screen, overlays included.
+diff --git a/packages/platform/src/coordinates.test.ts b/packages/platform/src/coordinates.test.ts
+index 4c159fa..c96b8f5 100644
+--- a/packages/platform/src/coordinates.test.ts
++++ b/packages/platform/src/coordinates.test.ts
+@@ -1,5 +1,5 @@
+ import { expect, it } from 'vitest'
+-import { mapPointBetweenRects } from './coordinates'
++import { mapPointBetweenRects, mapRectBetweenRects } from './coordinates'
+ 
+ it('round-trips the radial open point across fractional scaling and a negative monitor origin', () => {
+   const compositor = { x: -2400, y: 100, width: 2400, height: 1350 }
+@@ -13,3 +13,15 @@ it('rejects invalid coordinates and detached game geometry', () => {
+   expect(mapPointBetweenRects({ x: NaN, y: 0 }, rect, rect)).toBeNull()
+   expect(mapPointBetweenRects({ x: 0, y: 0 }, { ...rect, width: 0 }, rect)).toBeNull()
+ })
++
++it('maps a rectangle between spaces with the same scale ratio as its origin', () => {
++  const from = { x: -2400, y: 100, width: 2400, height: 1350 }
++  const to = { x: -1920, y: 80, width: 1920, height: 1080 }
++  expect(mapRectBetweenRects({ x: -1800, y: 775, width: 100, height: 50 }, from, to)).toEqual({
++    x: -1440,
++    y: 620,
++    width: 80,
++    height: 40,
++  })
++  expect(mapRectBetweenRects({ x: 0, y: 0, width: 1, height: 1 }, { ...from, width: 0 }, to)).toBeNull()
++})
+diff --git a/packages/platform/src/coordinates.ts b/packages/platform/src/coordinates.ts
+index ace20de..c910aeb 100644
+--- a/packages/platform/src/coordinates.ts
++++ b/packages/platform/src/coordinates.ts
+@@ -18,3 +18,20 @@ export function mapPointBetweenRects(
+     y: to.y + ((point.y - from.y) * to.height) / from.height,
+   }
+ }
++
++/** Map a rectangle between two spaces that share an origin, the same way
++ *  mapPointBetweenRects maps a point. */
++export function mapRectBetweenRects(
++  rect: { x: number; y: number; width: number; height: number },
++  from: { x: number; y: number; width: number; height: number },
++  to: { x: number; y: number; width: number; height: number },
++): { x: number; y: number; width: number; height: number } | null {
++  const origin = mapPointBetweenRects({ x: rect.x, y: rect.y }, from, to)
++  if (!origin) return null
++  return {
++    x: origin.x,
++    y: origin.y,
++    width: (rect.width * to.width) / from.width,
++    height: (rect.height * to.height) / from.height,
++  }
++}
+diff --git a/packages/platform/src/hyprland/backend.test.ts b/packages/platform/src/hyprland/backend.test.ts
+index cbf59c5..d3085d1 100644
+--- a/packages/platform/src/hyprland/backend.test.ts
++++ b/packages/platform/src/hyprland/backend.test.ts
+@@ -9,9 +9,9 @@ vi.mock('./tracker', () => ({
+   getHyprlandGameBounds: mock.bounds,
+   getHyprlandPointerPhysical: vi.fn(),
+   hyprlandInputAllowed: vi.fn(),
+-  nameHyprlandOverlay: vi.fn(),
+   warpHyprlandCursor: vi.fn(),
+ }))
++vi.mock('../overlay-identity', () => ({ nameOverlayWindow: vi.fn() }))
+ vi.mock('./capture', () => ({ captureHyprlandGame: mock.capture }))
+ import { createHyprlandBackend } from './backend'
+ 
+diff --git a/packages/platform/src/hyprland/backend.ts b/packages/platform/src/hyprland/backend.ts
+index c9fd935..812295b 100644
+--- a/packages/platform/src/hyprland/backend.ts
++++ b/packages/platform/src/hyprland/backend.ts
+@@ -1,5 +1,6 @@
+ import { OVERLAY_WINDOW_OPTS, OverlayController } from 'electron-overlay-window'
+ import { controllerTracker } from '../controller'
++import { nameOverlayWindow } from '../overlay-identity'
+ import { electronGameWindowSource } from '../native/window-source'
+ import type { Backend } from '../types'
+ import { captureHyprlandGame } from './capture'
+@@ -10,7 +11,6 @@ import {
+   getHyprlandGameBounds,
+   getHyprlandPointerPhysical,
+   hyprlandInputAllowed,
+-  nameHyprlandOverlay,
+   warpHyprlandCursor,
+ } from './tracker'
+ 
+@@ -18,7 +18,7 @@ import {
+  *  the pointer, and `grim` for capture. Requires `grim` on PATH. */
+ export function createHyprlandBackend(): Backend {
+   return {
+-    traits: { compositorFocus: true, dipCoordinates: false, commandKey: false },
++    traits: { compositorFocus: true, dipCoordinates: false, commandKey: false, captureExcludesOverlays: false },
+     capture: { captureGame: captureHyprlandGame, gameWindowSource: electronGameWindowSource },
+     cursor: {
+       screenPoint: getHyprlandCursorDip,
+@@ -44,7 +44,7 @@ export function createHyprlandBackend(): Backend {
+       // The title is advertised before the renderer loads the one used by the
+       // user's overlay window rule.
+       overlayWindowOptions: () => ({ ...OVERLAY_WINDOW_OPTS, type: 'utility', title: 'Scalpel Overlay' }),
+-      adoptOverlay: nameHyprlandOverlay,
++      adoptOverlay: nameOverlayWindow,
+       beforeOverlayShow: () => {},
+     }),
+   }
+diff --git a/packages/platform/src/hyprland/tracker.ts b/packages/platform/src/hyprland/tracker.ts
+index e004d5e..3fee674 100644
+--- a/packages/platform/src/hyprland/tracker.ts
++++ b/packages/platform/src/hyprland/tracker.ts
+@@ -53,17 +53,6 @@ export function hyprlandInputAllowed(): boolean {
+   }
+ }
+ 
+-export function nameHyprlandOverlay(win: BrowserWindow): void {
+-  // Several plugin windows load the same HTML title. Keep the BrowserWindow
+-  // identity in every title so compositor focus lookup selects this window.
+-  const titlePrefix = `Scalpel Overlay ${win.id}`
+-  win.setTitle(titlePrefix)
+-  win.on('page-title-updated', (event, title) => {
+-    event.preventDefault()
+-    win.setTitle(`${titlePrefix}: ${title}`)
+-  })
+-}
+-
+ /** All interactive overlays share the mapping-aware focus retry loop. */
+ export function focusHyprlandPanel(win: BrowserWindow): void {
+   requestWindowFocus?.(win)
+diff --git a/packages/platform/src/native/backend.ts b/packages/platform/src/native/backend.ts
+index 424a01f..e1da005 100644
+--- a/packages/platform/src/native/backend.ts
++++ b/packages/platform/src/native/backend.ts
+@@ -2,6 +2,7 @@ import { type BrowserWindow, screen } from 'electron'
+ import { OVERLAY_WINDOW_OPTS, OverlayController } from 'electron-overlay-window'
+ import { controllerTracker } from '../controller'
+ import type { Backend, BackendId, WindowTracker } from '../types'
++import { x11GameBounds } from './bounds'
+ import { captureElectronGame } from './capture'
+ import { adoptMacOverlay, focusMacGame, trackContentBounds } from './macos'
+ import { electronGameWindowSource } from './window-source'
+@@ -11,21 +12,11 @@ import { linkX11Transient } from './x11-transient'
+ 
+ /** Game bounds in Electron DIP from the native tracker's physical bounds. */
+ function gameBounds(id: BackendId, win: BrowserWindow | null): Electron.Rectangle | null {
++  if (id === 'x11') return x11GameBounds()
+   const tb = OverlayController.targetBounds
+   if (!tb || tb.width <= 0 || tb.height <= 0) return null
+   if (id === 'windows') return screen.screenToDipRect(win, tb)
+-  if (id !== 'x11') return { x: tb.x, y: tb.y, width: tb.width, height: tb.height }
+-  // Electron 32 exposes neither screenToDipPoint nor screenToDipRect on Linux.
+-  // Match the native overlay tracker's Linux conversion so secondary windows
+-  // and cursor hit testing use the same DIP rectangle as the main overlay.
+-  const display = screen.getDisplayNearestPoint({ x: tb.x, y: tb.y })
+-  const scaleFactor = display.scaleFactor || 1
+-  return {
+-    x: Math.round(tb.x / scaleFactor),
+-    y: Math.round(tb.y / scaleFactor),
+-    width: Math.round(tb.width / scaleFactor),
+-    height: Math.round(tb.height / scaleFactor),
+-  }
++  return { x: tb.x, y: tb.y, width: tb.width, height: tb.height }
+ }
+ 
+ const WLROOTS_WATCH_MS = 150
+@@ -177,9 +168,17 @@ function macOverlay(): Pick<
+ 
+ /** electron-overlay-window's native tracker with Electron capture. Cursor
+  *  warping is implemented on Windows only. */
+-export function createNativeBackend(id: Exclude<BackendId, 'hyprland'>): Backend {
++export function createNativeBackend(id: Exclude<BackendId, 'hyprland' | 'niri'>): Backend {
+   return {
+-    traits: { compositorFocus: false, dipCoordinates: id === 'macos', commandKey: id === 'macos' },
++    // Windows (WDA_EXCLUDEFROMCAPTURE) and macOS (NSWindowSharingNone) can
++    // mark a window as unrecordable, so a screen capture leaves it out.
++    // Everywhere else the capture takes what is on screen, ring included.
++    traits: {
++      compositorFocus: false,
++      dipCoordinates: id === 'macos',
++      commandKey: id === 'macos',
++      captureExcludesOverlays: id === 'windows' || id === 'macos',
++    },
+     capture: { captureGame: captureElectronGame, gameWindowSource: electronGameWindowSource },
+     cursor: {
+       screenPoint: () => screen.getCursorScreenPoint(),
+diff --git a/packages/platform/src/native/bounds.ts b/packages/platform/src/native/bounds.ts
+new file mode 100644
+index 0000000..25275d8
+--- /dev/null
++++ b/packages/platform/src/native/bounds.ts
+@@ -0,0 +1,21 @@
++import { screen } from 'electron'
++import { OverlayController } from 'electron-overlay-window'
++
++/** The tracked game window in Electron DIP on X11.
++ *
++ *  Electron 32 exposes neither screenToDipPoint nor screenToDipRect on Linux,
++ *  so the conversion matches the native overlay tracker's Linux one: the
++ *  tracker's bounds are X11 root pixels, and the display's scale factor
++ *  turns them into CSS pixels. */
++export function x11GameBounds(): Electron.Rectangle | null {
++  const tb = OverlayController.targetBounds
++  if (!tb || tb.width <= 0 || tb.height <= 0) return null
++  const display = screen.getDisplayNearestPoint({ x: tb.x, y: tb.y })
++  const scaleFactor = display.scaleFactor || 1
++  return {
++    x: Math.round(tb.x / scaleFactor),
++    y: Math.round(tb.y / scaleFactor),
++    width: Math.round(tb.width / scaleFactor),
++    height: Math.round(tb.height / scaleFactor),
++  }
++}
+diff --git a/packages/platform/src/native/x11-override.test.ts b/packages/platform/src/native/x11-override.test.ts
+new file mode 100644
+index 0000000..454668c
+--- /dev/null
++++ b/packages/platform/src/native/x11-override.test.ts
+@@ -0,0 +1,79 @@
++import { beforeEach, expect, it, vi } from 'vitest'
++
++const mock = vi.hoisted(() => ({
++  connect: vi.fn<() => unknown>(() => ({})),
++  disconnect: vi.fn<() => number>(() => 0),
++  connectionError: vi.fn<() => number>(() => 0),
++  changeAttributes: vi.fn<(connection: unknown, window: number, mask: number, values: Buffer) => number>(() => 7),
++  check: vi.fn<() => unknown>(() => null),
++  free: vi.fn(),
++}))
++
++vi.mock('koffi', () => ({
++  default: {
++    load: () => ({
++      func: (name: string) => {
++        if (name.includes('xcb_connection_has_error')) return mock.connectionError
++        if (name.includes('xcb_connect')) return mock.connect
++        if (name.includes('xcb_disconnect')) return mock.disconnect
++        if (name === 'xcb_change_window_attributes') return mock.changeAttributes
++        if (name === 'xcb_request_check') return mock.check
++        throw new Error(`unexpected binding ${name}`)
++      },
++    }),
++    free: mock.free,
++  },
++}))
++
++import { makeOverrideRedirect } from './x11-override'
++
++beforeEach(() => {
++  vi.clearAllMocks()
++  mock.connect.mockReturnValue({})
++  mock.connectionError.mockReturnValue(0)
++  mock.changeAttributes.mockReturnValue(7)
++  mock.check.mockReturnValue(null)
++})
++
++it('marks the window override-redirect on a short-lived connection', () => {
++  const connection = {}
++  mock.connect.mockReturnValue(connection)
++  expect(makeOverrideRedirect(Buffer.from([0x78, 0x56, 0, 0]))).toBe(true)
++  expect(mock.connect).toHaveBeenCalledWith(null, null)
++  expect(mock.changeAttributes).toHaveBeenCalledWith(connection, 0x5678, 1 << 9, expect.any(Buffer))
++  expect(mock.check).toHaveBeenCalledWith(connection, 7)
++  expect(mock.disconnect).toHaveBeenCalledWith(connection)
++})
++
++it('reports failure when the X server is unreachable', () => {
++  mock.connect.mockReturnValue(null)
++  expect(makeOverrideRedirect(Buffer.from([1, 0, 0, 0]))).toBe(false)
++  expect(mock.disconnect).not.toHaveBeenCalled()
++})
++
++it('disconnects when the connection has an error', () => {
++  const connection = {}
++  mock.connect.mockReturnValue(connection)
++  mock.connectionError.mockReturnValue(1)
++  expect(makeOverrideRedirect(Buffer.from([1, 0, 0, 0]))).toBe(false)
++  expect(mock.changeAttributes).not.toHaveBeenCalled()
++  expect(mock.disconnect).toHaveBeenCalledWith(connection)
++})
++
++it('frees a request error and reports failure', () => {
++  const connection = {}
++  const error = {}
++  mock.connect.mockReturnValue(connection)
++  mock.check.mockReturnValue(error)
++  expect(makeOverrideRedirect(Buffer.from([1, 0, 0, 0]))).toBe(false)
++  expect(mock.free).toHaveBeenCalledWith(error)
++  expect(mock.disconnect).toHaveBeenCalledWith(connection)
++})
++
++it('reports failure when a native call throws or the handle is unusable', () => {
++  mock.connect.mockImplementationOnce(() => {
++    throw new Error('libxcb unavailable')
++  })
++  expect(makeOverrideRedirect(Buffer.from([1, 0, 0, 0]))).toBe(false)
++  expect(makeOverrideRedirect(Buffer.alloc(0))).toBe(false)
++})
+diff --git a/packages/platform/src/native/x11-override.ts b/packages/platform/src/native/x11-override.ts
+new file mode 100644
+index 0000000..ba8ec67
+--- /dev/null
++++ b/packages/platform/src/native/x11-override.ts
+@@ -0,0 +1,60 @@
++import koffi from 'koffi'
++
++/** XCB_CW_OVERRIDE_REDIRECT - the same bit the native overlay tracker sets on
++ *  the main overlay window. */
++const XCB_CW_OVERRIDE_REDIRECT = 1 << 9
++
++let bindings: ReturnType<typeof bind> | undefined
++
++function bind() {
++  const lib = koffi.load('libxcb.so.1')
++  return {
++    connect: lib.func('void *xcb_connect(const char *displayname, int *screenp)'),
++    disconnect: lib.func('int xcb_disconnect(void *connection)'),
++    connectionError: lib.func('int xcb_connection_has_error(void *connection)'),
++    changeAttributes: lib.func('xcb_change_window_attributes', 'uint32_t', [
++      'void *',
++      'uint32_t',
++      'uint32_t',
++      'void *',
++    ]),
++    // xcb_request_check returns the error reply as a pointer, or NULL when the
++    // request went through. Declaring it as an int would truncate the pointer
++    // and free() would abort the process on the error path.
++    check: lib.func('xcb_request_check', 'void *', ['void *', 'uint32_t']),
++  }
++}
++
++/** Mark a window as override-redirect, so the window manager leaves it alone.
++ *
++ *  An ordinary X11 client is a client the compositor manages: niri tiles it
++ *  like any other window, so an overlay ends up wherever the layout puts it
++ *  instead of where the app asked. Override-redirect windows are unmanaged:
++ *  they are mapped exactly where the client asks and never steal the focus.
++ *
++ *  This has to happen before the window is first mapped, the same way the
++ *  native overlay tracker does it for the main overlay window. */
++export function makeOverrideRedirect(handle: Buffer): boolean {
++  try {
++    bindings ??= bind()
++    const xcb = bindings
++    const connection = xcb.connect(null, null)
++    if (!connection) return false
++    try {
++      if (xcb.connectionError(connection)) return false
++      const windowId = handle.readUInt32LE(0)
++      const values = Buffer.alloc(4)
++      values.writeUInt32LE(1, 0)
++      const error = xcb.check(connection, xcb.changeAttributes(connection, windowId, XCB_CW_OVERRIDE_REDIRECT, values))
++      if (error) {
++        koffi.free(error)
++        return false
++      }
++      return true
++    } finally {
++      xcb.disconnect(connection)
++    }
++  } catch {
++    return false
++  }
++}
+diff --git a/packages/platform/src/native/x11-pointer.test.ts b/packages/platform/src/native/x11-pointer.test.ts
+new file mode 100644
+index 0000000..9671907
+--- /dev/null
++++ b/packages/platform/src/native/x11-pointer.test.ts
+@@ -0,0 +1,74 @@
++import { afterEach, beforeEach, expect, it, vi } from 'vitest'
++
++const mock = vi.hoisted(() => ({
++  pointer: { ok: true, x: -10, y: 20 },
++  openDisplay: vi.fn<(name: unknown) => unknown>(() => ({})),
++  closeDisplay: vi.fn<() => number>(() => 0),
++  defaultRootWindow: vi.fn<() => number>(() => 1),
++  queryPointer: vi.fn(
++    (_display: unknown, _window: number, _rootWindow: Buffer, _child: Buffer, rootX: Buffer, rootY: Buffer) => {
++      if (!mock.pointer.ok) return 0
++      rootX.writeInt32LE(mock.pointer.x, 0)
++      rootY.writeInt32LE(mock.pointer.y, 0)
++      return 1
++    },
++  ),
++}))
++
++vi.mock('koffi', () => ({
++  default: {
++    load: () => ({
++      func: (name: string) => {
++        if (name === 'XOpenDisplay') return mock.openDisplay
++        if (name === 'XCloseDisplay') return mock.closeDisplay
++        if (name === 'XDefaultRootWindow') return mock.defaultRootWindow
++        if (name === 'XQueryPointer') return mock.queryPointer
++        throw new Error(`unexpected binding ${name}`)
++      },
++    }),
++  },
++}))
++
++import { x11PointerRoot } from './x11-pointer'
++
++beforeEach(() => {
++  vi.clearAllMocks()
++  vi.stubGlobal('process', { ...process, platform: 'linux' })
++  mock.pointer = { ok: true, x: -10, y: 20 }
++  mock.openDisplay.mockReturnValue({})
++})
++
++afterEach(() => {
++  vi.unstubAllGlobals()
++})
++
++it('returns the live pointer in X11 root coordinates', () => {
++  expect(x11PointerRoot()).toEqual({ x: -10, y: 20 })
++  expect(mock.openDisplay).toHaveBeenCalledWith(null)
++  expect(mock.queryPointer).toHaveBeenCalled()
++  expect(mock.closeDisplay).toHaveBeenCalledWith(mock.openDisplay.mock.results[0].value)
++})
++
++it('returns null when the display cannot be opened or queried', () => {
++  mock.openDisplay.mockReturnValue(null)
++  expect(x11PointerRoot()).toBeNull()
++  expect(mock.queryPointer).not.toHaveBeenCalled()
++
++  mock.openDisplay.mockReturnValue({})
++  mock.pointer.ok = false
++  expect(x11PointerRoot()).toBeNull()
++  expect(mock.closeDisplay).toHaveBeenCalledOnce()
++})
++
++it('returns null when a native call throws', () => {
++  mock.openDisplay.mockImplementationOnce(() => {
++    throw new Error('libX11 unavailable')
++  })
++  expect(x11PointerRoot()).toBeNull()
++})
++
++it('returns null outside Linux', () => {
++  vi.stubGlobal('process', { ...process, platform: 'win32' })
++  expect(x11PointerRoot()).toBeNull()
++  expect(mock.openDisplay).not.toHaveBeenCalled()
++})
+diff --git a/packages/platform/src/native/x11-pointer.ts b/packages/platform/src/native/x11-pointer.ts
+new file mode 100644
+index 0000000..e23dc2a
+--- /dev/null
++++ b/packages/platform/src/native/x11-pointer.ts
+@@ -0,0 +1,56 @@
++import koffi from 'koffi'
++
++let bindings: ReturnType<typeof bind> | undefined
++
++function bind() {
++  const lib = koffi.load('libX11.so.6')
++  return {
++    openDisplay: lib.func('XOpenDisplay', 'void *', ['const char *']),
++    closeDisplay: lib.func('XCloseDisplay', 'int', ['void *']),
++    defaultRootWindow: lib.func('XDefaultRootWindow', 'uint32_t', ['void *']),
++    queryPointer: lib.func('XQueryPointer', 'int', [
++      'void *',
++      'uint32_t',
++      'void *',
++      'void *',
++      'void *',
++      'void *',
++      'void *',
++      'void *',
++      'void *',
++    ]),
++  }
++}
++
++/** The pointer position in X11 root coordinates, or null when the query fails.
++ *
++ *  Chromium's own cursor read only moves when the pointer passes over one of
++ *  our windows: the game is an X11 client of its own, so Chromium never sees
++ *  the motion and its cached position goes stale exactly where the app needs
++ *  it - over the game. The X server's own answer is live everywhere, which is
++ *  what a radial menu opening under the cursor has to be built on. */
++export function x11PointerRoot(): { x: number; y: number } | null {
++  if (process.platform !== 'linux') return null
++  try {
++    bindings ??= bind()
++    const x11 = bindings
++    const display = x11.openDisplay(null)
++    if (!display) return null
++    try {
++      const root = x11.defaultRootWindow(display)
++      const rootWindow = Buffer.alloc(4)
++      const child = Buffer.alloc(4)
++      const rootX = Buffer.alloc(4)
++      const rootY = Buffer.alloc(4)
++      const winX = Buffer.alloc(4)
++      const winY = Buffer.alloc(4)
++      const mask = Buffer.alloc(4)
++      if (x11.queryPointer(display, root, rootWindow, child, rootX, rootY, winX, winY, mask) === 0) return null
++      return { x: rootX.readInt32LE(0), y: rootY.readInt32LE(0) }
++    } finally {
++      x11.closeDisplay(display)
++    }
++  } catch {
++    return null
++  }
++}
+diff --git a/packages/platform/src/niri/backend.test.ts b/packages/platform/src/niri/backend.test.ts
+new file mode 100644
+index 0000000..0e5ea3b
+--- /dev/null
++++ b/packages/platform/src/niri/backend.test.ts
+@@ -0,0 +1,108 @@
++import { beforeEach, expect, it, vi } from 'vitest'
++const mock = vi.hoisted(() => ({
++  capture: vi.fn(),
++  attach: vi.fn(),
++  attachNiri: vi.fn(),
++  setTitles: vi.fn(),
++  inputAllowed: vi.fn(() => true),
++  override: vi.fn(),
++  pointer: vi.fn(() => null as { x: number; y: number } | null),
++  displayScale: 2,
++  link: vi.fn(),
++  nameOverlay: vi.fn(),
++  controllerHasFocus: true,
++  controllerTitles: [] as string[],
++}))
++vi.mock('electron', () => ({
++  screen: {
++    getCursorScreenPoint: () => ({ x: 1, y: 2 }),
++    getDisplayNearestPoint: () => ({ scaleFactor: mock.displayScale }),
++  },
++}))
++vi.mock('electron-overlay-window', () => ({
++  OVERLAY_WINDOW_OPTS: { transparent: true },
++  OverlayController: {
++    attachByTitles: mock.attach,
++    setTargetTitles: (titles: string[]) => mock.controllerTitles.push(...titles),
++    get targetHasFocus() {
++      return mock.controllerHasFocus
++    },
++    targetBounds: { x: 0, y: 0, width: 2560, height: 1080 },
++  },
++}))
++vi.mock('./capture', () => ({ captureNiriGame: mock.capture }))
++vi.mock('./tracker', () => ({
++  attachNiriOverlay: mock.attachNiri,
++  setNiriTargetTitles: mock.setTitles,
++  niriInputAllowed: mock.inputAllowed,
++}))
++vi.mock('../native/x11-override', () => ({ makeOverrideRedirect: mock.override }))
++vi.mock('../native/x11-pointer', () => ({ x11PointerRoot: mock.pointer }))
++vi.mock('../native/x11-transient', () => ({ linkX11Transient: mock.link }))
++vi.mock('../native/window-source', () => ({ electronGameWindowSource: vi.fn() }))
++vi.mock('../overlay-identity', () => ({ nameOverlayWindow: mock.nameOverlay }))
++import { createNiriBackend } from './backend'
++
++const handle = Buffer.from([1, 0, 0, 0])
++const win = { getNativeWindowHandle: () => handle, focus: vi.fn() } as unknown as Electron.BrowserWindow
++
++beforeEach(() => {
++  vi.clearAllMocks()
++  mock.controllerHasFocus = true
++  mock.controllerTitles = []
++  mock.pointer.mockReturnValue(null)
++  mock.displayScale = 2
++  mock.inputAllowed.mockReturnValue(true)
++})
++
++it('captures through grim instead of the portal picker', async () => {
++  mock.capture.mockResolvedValue({ frame: null, failure: 'focus' })
++  const backend = createNiriBackend()
++  expect(await backend.capture.captureGame({ skipFocusGate: true })).toEqual({ frame: null, failure: 'focus' })
++  expect(mock.capture).toHaveBeenCalledWith({ skipFocusGate: true })
++})
++
++it('keeps the overlay unmanaged, so niri does not tile it', () => {
++  createNiriBackend().windowTracker.adoptOverlay(win)
++  expect(mock.override).toHaveBeenCalledWith(handle)
++  expect(mock.nameOverlay).toHaveBeenCalledWith(win)
++})
++
++it('keeps the overlay usable when override-redirect cannot be set', () => {
++  mock.override.mockImplementationOnce(() => {
++    throw new Error('libxcb unavailable')
++  })
++  expect(() => createNiriBackend().windowTracker.adoptOverlay(win)).not.toThrow()
++  expect(mock.nameOverlay).toHaveBeenCalledWith(win)
++})
++
++it('keeps the focus answer of the window tracker that owns the overlay', () => {
++  const backend = createNiriBackend()
++  mock.controllerHasFocus = false
++  expect(backend.windowTracker.targetHasFocus).toBe(false)
++  mock.controllerHasFocus = true
++  expect(backend.windowTracker.targetHasFocus).toBe(true)
++})
++
++it('gates input on the compositor instead of the X11 tracker', () => {
++  mock.inputAllowed.mockReturnValue(false)
++  expect(createNiriBackend().windowTracker.inputAllowed()).toBe(false)
++})
++
++it('reads the live X pointer in DIP and falls back to Electron when unavailable', () => {
++  const backend = createNiriBackend()
++  mock.pointer.mockReturnValue({ x: 200, y: 100 })
++  expect(backend.cursor.screenPoint()).toEqual({ x: 100, y: 50 })
++  mock.pointer.mockReturnValue(null)
++  expect(backend.cursor.screenPoint()).toEqual({ x: 1, y: 2 })
++})
++
++it('passes the watched titles to niri when the game is attached and retargeted', () => {
++  const backend = createNiriBackend()
++  backend.windowTracker.attach(win, ['Path of Exile'])
++  expect(mock.attach).toHaveBeenCalledWith(win, ['Path of Exile'])
++  expect(mock.attachNiri).toHaveBeenCalledWith(win, ['Path of Exile'])
++  backend.windowTracker.setTargetTitles(['Path of Exile 2'])
++  expect(mock.setTitles).toHaveBeenCalledWith(['Path of Exile 2'])
++  expect(mock.controllerTitles).toEqual(['Path of Exile 2'])
++})
+diff --git a/packages/platform/src/niri/backend.ts b/packages/platform/src/niri/backend.ts
+new file mode 100644
+index 0000000..e3e2620
+--- /dev/null
++++ b/packages/platform/src/niri/backend.ts
+@@ -0,0 +1,81 @@
++import { screen } from 'electron'
++import { OVERLAY_WINDOW_OPTS, OverlayController } from 'electron-overlay-window'
++import { controllerTracker } from '../controller'
++import { x11GameBounds } from '../native/bounds'
++import { makeOverrideRedirect } from '../native/x11-override'
++import { x11PointerRoot } from '../native/x11-pointer'
++import { linkX11Transient } from '../native/x11-transient'
++import { electronGameWindowSource } from '../native/window-source'
++import { nameOverlayWindow } from '../overlay-identity'
++import type { Backend } from '../types'
++import { captureNiriGame } from './capture'
++import { attachNiriOverlay, niriInputAllowed, placeOverlay, setNiriTargetTitles } from './tracker'
++
++/** The pointer in Electron DIP.
++ *
++ *  Chromium's own read only moves when the pointer passes over one of our
++ *  windows, and the game is an X11 client of its own - so over the game the
++ *  cached position is stale, and a radial menu would open where the pointer
++ *  used to be. The X server's answer is live. */
++function pointerDip(): Electron.Point | null {
++  const pointer = x11PointerRoot()
++  if (!pointer) return null
++  const display = screen.getDisplayNearestPoint({ x: pointer.x, y: pointer.y })
++  const scale = display.scaleFactor || 1
++  return { x: pointer.x / scale, y: pointer.y / scale }
++}
++
++/** niri over XWayland: the X11 tracker places the overlay over the game
++ *  window, niri's IPC answers what X11 cannot see under a Wayland compositor
++ *  - which window holds the focus and which workspace is on screen - and
++ *  `grim` captures the game without a screen-sharing picker. */
++export function createNiriBackend(): Backend {
++  return {
++    traits: { compositorFocus: false, dipCoordinates: false, commandKey: false, captureExcludesOverlays: false },
++    capture: { captureGame: captureNiriGame, gameWindowSource: electronGameWindowSource },
++    cursor: {
++      screenPoint: () => pointerDip() ?? screen.getCursorScreenPoint(),
++      trackerPoint: () => null,
++      warpTo: () => {},
++    },
++    windowTracker: controllerTracker({
++      gameBounds: () => x11GameBounds(),
++      attach: (win, titles) => {
++        attachNiriOverlay(win, titles)
++        OverlayController.attachByTitles(win, titles)
++      },
++      setTargetTitles: (titles) => {
++        setNiriTargetTitles(titles)
++        OverlayController.setTargetTitles(titles)
++      },
++      focusOverlay: (win) => win.focus(),
++      inputAllowed: niriInputAllowed,
++      overlayWindowOptions: () => ({ ...OVERLAY_WINDOW_OPTS }),
++      placeOverlay: (win, rect) => placeOverlay(win, rect),
++      adoptOverlay: (win) => {
++        // The compositor must not manage this window: niri tiles ordinary
++        // X11 clients, so an overlay would end up wherever the layout puts
++        // it instead of over the game. The main overlay window gets this
++        // from the native tracker; the secondary ones have to ask for it
++        // themselves, before they are first mapped.
++        //
++        // The name is what tells our windows apart from other X11
++        // clients: under niri they all report the XWayland host's pid.
++        nameOverlayWindow(win)
++        try {
++          makeOverrideRedirect(win.getNativeWindowHandle())
++        } catch {
++          // No native handle yet - the window is not created, so there is
++          // nothing for the compositor to place.
++        }
++      },
++      beforeOverlayShow: (win, gameTitle) => {
++        try {
++          linkX11Transient(win.getNativeWindowHandle(), gameTitle)
++        } catch {
++          // Keep the overlay usable if the native X11 backend is unavailable.
++        }
++      },
++    }),
++  }
++}
+diff --git a/packages/platform/src/niri/capture.test.ts b/packages/platform/src/niri/capture.test.ts
+new file mode 100644
+index 0000000..eaeeb08
+--- /dev/null
++++ b/packages/platform/src/niri/capture.test.ts
+@@ -0,0 +1,201 @@
++import { beforeEach, describe, expect, it, vi } from 'vitest'
++
++const mock = vi.hoisted(() => ({
++  exec: vi.fn(),
++  image: vi.fn(),
++  bounds: { x: 0, y: 0, width: 2560, height: 1080 } as { x: number; y: number; width: number; height: number },
++  focusedId: 1232,
++  workspaceActive: true,
++  frameWidth: 2560,
++  frameHeight: 1080,
++  outputScale: 1,
++  toBitmap: vi.fn(() => Buffer.from('bgra')),
++}))
++
++vi.mock('node:child_process', () => ({ execFile: vi.fn() }))
++vi.mock('node:util', () => ({ promisify: () => mock.exec }))
++vi.mock('electron', () => ({
++  nativeImage: { createFromBuffer: mock.image },
++  screen: {
++    getDisplayNearestPoint: () => ({ scaleFactor: 1 }),
++    getAllDisplays: () => [{ label: 'DP-2', scaleFactor: 1 }],
++  },
++}))
++vi.mock('electron-overlay-window', () => ({
++  OverlayController: {
++    get targetBounds() {
++      return mock.bounds
++    },
++  },
++}))
++vi.mock('./tracker', () => ({ getNiriGameTitles: () => ['Path of Exile'] }))
++
++import { overlayWindowTitle } from '../overlay-identity'
++import { captureNiriGame } from './capture'
++
++const gameWindow = {
++  id: 1232,
++  title: 'Path of Exile',
++  app_id: 'steam_app_238960',
++  pid: 2186,
++  workspace_id: 71,
++  is_focused: true,
++  is_floating: false,
++  layout: {
++    pos_in_scrolling_layout: [1, 1],
++    tile_size: [2560, 1080],
++    window_size: [2560, 1080],
++    window_offset_in_tile: [0, 0],
++    tile_pos_in_workspace_view: null,
++  },
++}
++
++const otherWindow = { ...gameWindow, id: 999, title: 'Alacritty', app_id: 'Alacritty', pid: 4242, workspace_id: 10 }
++
++const json = (value: unknown): string => JSON.stringify(value)
++
++beforeEach(() => {
++  vi.clearAllMocks()
++  mock.bounds = { x: 0, y: 0, width: 2560, height: 1080 }
++  mock.focusedId = 1232
++  mock.workspaceActive = true
++  mock.frameWidth = 2560
++  mock.frameHeight = 1080
++  mock.outputScale = 1
++  mock.exec.mockImplementation(async (cmd: string, args: string[]) => {
++    if (cmd === 'grim') return { stdout: Buffer.from('png') }
++    if (args[2] === 'windows') return { stdout: json([gameWindow, otherWindow]) }
++    if (args[2] === 'focused-window') {
++      return { stdout: json(mock.focusedId === gameWindow.id ? gameWindow : otherWindow) }
++    }
++    if (args[2] === 'workspaces') {
++      return {
++        stdout: json([
++          { id: 71, output: 'DP-2', is_active: mock.workspaceActive, is_focused: true, active_window_id: 1232 },
++        ]),
++      }
++    }
++    return {
++      stdout: json({
++        'DP-2': {
++          name: 'DP-2',
++          physical: { x: 0, y: 0, width: 2560 * mock.outputScale, height: 1440 * mock.outputScale },
++          logical: { x: 0, y: 0, width: 2560, height: 1440, scale: mock.outputScale },
++        },
++      }),
++    }
++  })
++  mock.image.mockReturnValue({
++    isEmpty: () => false,
++    getSize: () => ({ width: mock.frameWidth, height: mock.frameHeight }),
++    toBitmap: mock.toBitmap,
++  })
++})
++
++describe('niri game capture', () => {
++  it('captures the game region with grim instead of the portal picker', async () => {
++    expect(await captureNiriGame()).toEqual({
++      frame: {
++        data: Buffer.from('bgra'),
++        width: 2560,
++        height: 1080,
++        gameSize: { width: 2560, height: 1080 },
++        scale: 1,
++      },
++    })
++    expect(mock.exec).toHaveBeenCalledWith(
++      'grim',
++      ['-g', '0,0 2560x1080', '-s', '1', '-l', '1', '-'],
++      expect.objectContaining({ encoding: 'buffer', timeout: 5000 }),
++    )
++  })
++
++  it("grabs the output's own pixels on a scaled output", async () => {
++    mock.outputScale = 2
++    mock.frameWidth = 5120
++    mock.frameHeight = 2160
++    // The tracker counts logical pixels here, so the grab has to be twice as
++    // large to cover the game - and the frame is the game's own size.
++    expect((await captureNiriGame()).frame).toMatchObject({ width: 5120, height: 2160, scale: 1 })
++    expect(mock.exec).toHaveBeenCalledWith('grim', expect.arrayContaining(['-g', '0,0 5120x2160']), expect.anything())
++  })
++
++  it('rejects another application holding the focus before the grab', async () => {
++    mock.focusedId = 999
++    expect(await captureNiriGame()).toEqual({ frame: null, failure: 'focus' })
++    expect(mock.exec).not.toHaveBeenCalledWith('grim', expect.anything(), expect.anything())
++  })
++
++  it('rejects a game whose workspace is not the one on screen', async () => {
++    mock.workspaceActive = false
++    expect(await captureNiriGame()).toEqual({ frame: null, failure: 'focus' })
++    expect(mock.exec).not.toHaveBeenCalledWith('grim', expect.anything(), expect.anything())
++  })
++
++  it('discards a frame when the focus changes during the grab', async () => {
++    const original = mock.exec.getMockImplementation()!
++    mock.exec.mockImplementation(async (cmd: string, args: string[]) => {
++      const result = await original(cmd, args)
++      if (cmd === 'grim') mock.focusedId = 999
++      return result
++    })
++    expect(await captureNiriGame()).toEqual({ frame: null, failure: 'focus' })
++    expect(mock.toBitmap).not.toHaveBeenCalled()
++  })
++
++  it('rejects a tracked rectangle that does not match the window niri reports', async () => {
++    mock.bounds = { x: 0, y: 0, width: 1920, height: 1080 }
++    expect(await captureNiriGame()).toEqual({ frame: null, failure: 'geometry' })
++    expect(mock.exec).not.toHaveBeenCalledWith('grim', expect.anything(), expect.anything())
++  })
++
++  it('rejects a rectangle that falls outside every output', async () => {
++    mock.bounds = { x: 0, y: 0, width: 2560, height: 1080 }
++    mock.exec.mockImplementation(async (cmd: string, args: string[]) => {
++      if (cmd === 'grim') return { stdout: Buffer.from('png') }
++      if (args[2] === 'windows') return { stdout: json([gameWindow]) }
++      if (args[2] === 'focused-window') return { stdout: json(gameWindow) }
++      if (args[2] === 'workspaces') {
++        return { stdout: json([{ id: 71, output: 'DP-2', is_active: true, is_focused: true }]) }
++      }
++      return { stdout: json({ 'DP-2': { name: 'DP-2', logical: { x: 0, y: 0, width: 1280, height: 720, scale: 1 } } }) }
++    })
++    expect(await captureNiriGame()).toEqual({ frame: null, failure: 'geometry' })
++    expect(mock.exec).not.toHaveBeenCalledWith('grim', expect.anything(), expect.anything())
++  })
++
++  it('reports no source when niri does not know the game window', async () => {
++    mock.exec.mockImplementation(async (cmd: string, args: string[]) => {
++      if (cmd === 'grim') return { stdout: Buffer.from('png') }
++      if (args[2] === 'windows') return { stdout: json([otherWindow]) }
++      if (args[2] === 'workspaces') {
++        return { stdout: json([{ id: 71, output: 'DP-2', is_active: true, is_focused: true }]) }
++      }
++      return { stdout: json(otherWindow) }
++    })
++    expect(await captureNiriGame()).toEqual({ frame: null, failure: 'no-source' })
++  })
++
++  it('accepts our own overlay holding the focus for callers that vouch for it', async () => {
++    mock.focusedId = 999
++    mock.exec.mockImplementation(async (cmd: string, args: string[]) => {
++      if (cmd === 'grim') return { stdout: Buffer.from('png') }
++      if (args[2] === 'windows') return { stdout: json([gameWindow]) }
++      if (args[2] === 'focused-window') {
++        return { stdout: json({ ...gameWindow, id: 5, title: overlayWindowTitle(7) }) }
++      }
++      if (args[2] === 'workspaces') {
++        return { stdout: json([{ id: 71, output: 'DP-2', is_active: true, is_focused: true }]) }
++      }
++      return {
++        stdout: json({ 'DP-2': { name: 'DP-2', logical: { x: 0, y: 0, width: 2560, height: 1440, scale: 1 } } }),
++      }
++    })
++    expect((await captureNiriGame({ skipFocusGate: true })).frame).not.toBeNull()
++  })
++
++  it('reports an error when the compositor does not answer', async () => {
++    mock.exec.mockRejectedValue(new Error('niri msg exploded'))
++    expect(await captureNiriGame()).toEqual({ frame: null, failure: 'error' })
++  })
++})
+diff --git a/packages/platform/src/niri/capture.ts b/packages/platform/src/niri/capture.ts
+new file mode 100644
+index 0000000..8408af8
+--- /dev/null
++++ b/packages/platform/src/niri/capture.ts
+@@ -0,0 +1,118 @@
++import { execFile } from 'node:child_process'
++import { promisify } from 'node:util'
++import { nativeImage, screen } from 'electron'
++import { OverlayController } from 'electron-overlay-window'
++import type { CaptureFailure, CaptureOptions, CaptureResult } from '../types'
++import { locateTracked, toPhysical } from './geometry'
++import { niriFocusedWindow, niriOutputs, niriWindows, niriWorkspaces } from './ipc'
++import { isNiriGameContext, matchNiriWindow, type NiriWindow } from './policy'
++import { getNiriGameTitles } from './tracker'
++
++const exec = promisify(execFile)
++
++/** Longest captured side. Captures retain up to 2160 pixels of vertical
++ *  resolution for OCR; anything taller is scaled down rather than dropped. */
++const MAX_CAPTURE_HEIGHT = 2160
++
++/** One-shot compositor capture of the game window.
++ *
++ *  niri's IPC only reports window positions relative to its scrolling layout,
++ *  so the absolute rectangle comes from the X11 tracker - the same source the
++ *  overlay is positioned by, which keeps the captured pixels and the overlay
++ *  in one coordinate space. niri contributes what X11 cannot answer under a
++ *  Wayland compositor: which window is the game, whether it holds the focus,
++ *  and which workspace is on screen.
++ *
++ *  The tracker counts the X root's pixels and niri its logical ones, so the
++ *  two only describe the same window when the tracker and the compositor
++ *  agree on the game's size. That agreement is the check: a stale tracker
++ *  rect fails it instead of grabbing whatever happens to sit at those
++ *  coordinates, and it also says which space the grab has to be made in.
++ *
++ *  Never fall back to the portal on failure: ambient callers also use this
++ *  API, and the portal picker steals input from a fullscreen game. */
++export async function captureNiriGame(opts?: CaptureOptions): Promise<CaptureResult> {
++  const tb = OverlayController.targetBounds
++  if (!tb?.width || !tb.height) return fail('bounds')
++
++  try {
++    const windows = await niriWindows()
++    const game = findGame(windows)
++    if (!game) return fail('no-source')
++
++    // The game's workspace has to be the one on screen: a window can hold the
++    // focus while its workspace stays in the background, and then the pixels
++    // at the game's rectangle belong to whatever the user is looking at.
++    const workspace = (await niriWorkspaces()).find((w) => w.id === game.workspaceId)
++    if (!workspace?.isActive) return fail('focus')
++
++    const allowed = (focused: NiriWindow | null): boolean =>
++      opts?.skipFocusGate ? isNiriGameContext(focused, game) : focused?.id === game.id
++    if (!allowed(await niriFocusedWindow())) return fail('focus')
++
++    const outputs = await niriOutputs()
++    const located = locateTracked(tb, game.size.width, outputs)
++    if (!located) return fail('geometry')
++    // grim takes the output's own pixels, which are not the tracker's.
++    const region = toPhysical(located.output, tb, located.space)
++    const centerX = tb.x + tb.width / 2
++    const centerY = tb.y + tb.height / 2
++    // The region is in pixels already, so the grab is only ever scaled down.
++    const scale = Math.min(1, MAX_CAPTURE_HEIGHT / region.height)
++
++    const { stdout } = await exec(
++      'grim',
++      ['-g', `${region.x},${region.y} ${region.width}x${region.height}`, '-s', String(scale), '-l', '1', '-'],
++      { encoding: 'buffer', timeout: 5000, maxBuffer: 64 * 1024 * 1024 },
++    )
++    const img = nativeImage.createFromBuffer(stdout)
++    if (img.isEmpty()) return fail('empty-frame')
++    const { width, height } = img.getSize()
++    if (Math.abs(width - region.width * scale) > 2 || Math.abs(height - region.height * scale) > 2) {
++      return fail('geometry')
++    }
++
++    // A focus change during the grab means the pixels may belong to another
++    // application; discard the frame instead of handing it to a plugin.
++    if (!allowed(await niriFocusedWindow())) return fail('focus')
++
++    // The output names the display, the way the compositor and X11 both name
++    // it; the fallback is the display nearest the game.
++    const display =
++      screen.getAllDisplays().find((d) => d.label === located.output.name) ??
++      screen.getDisplayNearestPoint({ x: centerX, y: centerY })
++    const scaleFactor = display.scaleFactor || 1
++    const gameSize = { width: Math.round(region.width / scaleFactor), height: Math.round(region.height / scaleFactor) }
++    if (gameSize.width <= 0 || gameSize.height <= 0) return fail('geometry')
++    return {
++      frame: {
++        data: img.toBitmap(),
++        width,
++        height,
++        gameSize,
++        scale: width / gameSize.width,
++      },
++    }
++  } catch (error) {
++    if (process.env.SCALPEL_DEBUG_LOG) {
++      console.error('[screen-capture] niri capture failed (requires grim and the niri CLI):', error)
++    }
++    return fail('error')
++  }
++}
++
++/** The game among the tracked titles, in the order they were attached. */
++function findGame(windows: NiriWindow[]): NiriWindow | null {
++  for (const title of getNiriGameTitles()) {
++    const match = matchNiriWindow(windows, title)
++    if (match) return match
++  }
++  return null
++}
++
++/** Every abandoned grab goes through here so none of them can go back to being
++ *  a bare `null` with no way to tell it from the other five. */
++function fail(failure: CaptureFailure): CaptureResult {
++  if (process.env.SCALPEL_DEBUG_LOG) console.error('[screen-capture] no frame:', failure)
++  return { frame: null, failure }
++}
+diff --git a/packages/platform/src/niri/geometry.test.ts b/packages/platform/src/niri/geometry.test.ts
+new file mode 100644
+index 0000000..60e67cb
+--- /dev/null
++++ b/packages/platform/src/niri/geometry.test.ts
+@@ -0,0 +1,61 @@
++import { describe, expect, it } from 'vitest'
++import { locateTracked, toLogical, toPhysical, trackerSpace } from './geometry'
++import type { NiriOutput } from './policy'
++
++const output = (scale: number, x = 0): NiriOutput => ({
++  name: 'DP-2',
++  logical: { x, y: 0, width: 2560, height: 1440, scale },
++  physical: { x: x * scale, y: 0, width: 2560 * scale, height: 1440 * scale },
++})
++
++describe('the space the tracker counts in', () => {
++  it('reads a tracker that counts logical pixels', () => {
++    expect(trackerSpace(2560, 2560, 1)).toBe('logical')
++    expect(trackerSpace(2560, 2560, 2)).toBe('logical')
++  })
++
++  it("reads a tracker that counts the output's own pixels", () => {
++    expect(trackerSpace(5120, 2560, 2)).toBe('physical')
++  })
++
++  it('refuses a tracker that describes another window', () => {
++    expect(trackerSpace(1920, 2560, 1)).toBeNull()
++    expect(trackerSpace(1920, 2560, 2)).toBeNull()
++    expect(trackerSpace(2560, 0, 1)).toBeNull()
++  })
++})
++
++describe('the output a tracked window sits on', () => {
++  it('finds the output and the space together', () => {
++    const located = locateTracked({ x: 0, y: 0, width: 5120, height: 2160 }, 2560, [output(2)])
++    expect(located?.space).toBe('physical')
++    expect(located?.output.name).toBe('DP-2')
++  })
++
++  it('finds a window that is on the second monitor', () => {
++    const located = locateTracked({ x: 2560, y: 0, width: 2560, height: 1440 }, 2560, [output(1, 2560)])
++    expect(located?.space).toBe('logical')
++  })
++
++  it('refuses a window that is on no output', () => {
++    expect(locateTracked({ x: 9000, y: 0, width: 2560, height: 1440 }, 2560, [output(1)])).toBeNull()
++  })
++})
++
++describe('moving between the spaces', () => {
++  it("scales a logical rectangle up to the output's pixels", () => {
++    const scaled = toPhysical(output(2), { x: 100, y: 50, width: 2560, height: 1440 }, 'logical')
++    expect(scaled).toEqual({ x: 200, y: 100, width: 5120, height: 2880 })
++  })
++
++  it("scales the output's pixels back down to logical ones", () => {
++    const scaled = toLogical(output(2), { x: 200, y: 100, width: 5120, height: 2880 }, 'physical')
++    expect(scaled).toEqual({ x: 100, y: 50, width: 2560, height: 1440 })
++  })
++
++  it('leaves a rectangle alone when it already counts in the space asked for', () => {
++    const rect = { x: 100, y: 50, width: 2560, height: 1440 }
++    expect(toPhysical(output(2), rect, 'physical')).toBe(rect)
++    expect(toLogical(output(2), rect, 'logical')).toBe(rect)
++  })
++})
+diff --git a/packages/platform/src/niri/geometry.ts b/packages/platform/src/niri/geometry.ts
+new file mode 100644
+index 0000000..0e2d467
+--- /dev/null
++++ b/packages/platform/src/niri/geometry.ts
+@@ -0,0 +1,67 @@
++import { mapRectBetweenRects } from '../coordinates'
++import type { NiriOutput } from './policy'
++
++/** A rectangle in one pixel space. */
++export interface Rect {
++  x: number
++  y: number
++  width: number
++  height: number
++}
++
++/** How many pixels the tracker and the compositor may disagree by. */
++export const SIZE_TOLERANCE_PX = 2
++
++/** The space the X11 tracker counts in.
++ *
++ *  The tracker counts the X root's pixels, niri counts its logical ones, and
++ *  a compositor that leaves its XWayland clients unscaled makes the two
++ *  differ by the output's scale. Which one the tracker reports cannot be read
++ *  up front, but the game's own size settles it: the tracker and niri have to
++ *  describe the same window, and only one of the two readings does. */
++export type TrackerSpace = 'logical' | 'physical'
++
++/** The space the tracker counts in, or null when neither reading fits the
++ *  game's size - which means the tracker is looking at another window. */
++export function trackerSpace(trackerWidth: number, gameWidth: number, scale: number): TrackerSpace | null {
++  if (gameWidth <= 0) return null
++  if (Math.abs(trackerWidth - gameWidth) <= SIZE_TOLERANCE_PX) return 'logical'
++  if (Math.abs(trackerWidth - gameWidth * scale) <= SIZE_TOLERANCE_PX) return 'physical'
++  return null
++}
++
++/** The output a tracked rectangle sits on, and the space the tracker counts
++ *  in. The rectangle is the game's, in the tracker's pixels. */
++export function locateTracked(
++  tracked: Rect,
++  gameWidth: number,
++  outputs: NiriOutput[],
++): { output: NiriOutput; space: TrackerSpace } | null {
++  for (const output of outputs) {
++    const space = trackerSpace(tracked.width, gameWidth, output.logical.scale)
++    if (!space) continue
++    const area = space === 'logical' ? output.logical : output.physical
++    if (contains(area, tracked)) return { output, space }
++  }
++  return null
++}
++
++/** The rectangle in the output's physical pixels, which is what a screen grab
++ *  takes. */
++export function toPhysical(output: NiriOutput, rect: Rect, space: TrackerSpace): Rect {
++  if (space === 'physical') return rect
++  return mapRectBetweenRects(rect, output.logical, output.physical) ?? rect
++}
++
++/** The rectangle in niri's logical pixels, which is what the compositor moves
++ *  windows to. */
++export function toLogical(output: NiriOutput, rect: Rect, space: TrackerSpace): Rect {
++  if (space === 'logical') return rect
++  return mapRectBetweenRects(rect, output.physical, output.logical) ?? rect
++}
++
++function contains(area: Rect, rect: Rect): boolean {
++  const cx = rect.x + rect.width / 2
++  const cy = rect.y + rect.height / 2
++  return cx >= area.x && cx < area.x + area.width && cy >= area.y && cy < area.y + area.height
++}
+diff --git a/packages/platform/src/niri/ipc.ts b/packages/platform/src/niri/ipc.ts
+new file mode 100644
+index 0000000..554a118
+--- /dev/null
++++ b/packages/platform/src/niri/ipc.ts
+@@ -0,0 +1,46 @@
++import { execFile } from 'node:child_process'
++import { promisify } from 'node:util'
++import {
++  parseNiriOutput,
++  parseNiriWindow,
++  parseNiriWorkspace,
++  type NiriOutput,
++  type NiriWindow,
++  type NiriWorkspace,
++} from './policy'
++
++const exec = promisify(execFile)
++
++/** Ask the compositor. `niri msg -j <query>` prints the requested tree as
++ *  JSON; the queries never change compositor state. */
++async function niriJson(query: string[]): Promise<unknown> {
++  const { stdout } = await exec('niri', ['msg', '-j', ...query], {
++    timeout: 1000,
++    maxBuffer: 16 * 1024 * 1024,
++  })
++  return JSON.parse(stdout)
++}
++
++export async function niriWindows(): Promise<NiriWindow[]> {
++  const raw = await niriJson(['windows'])
++  if (!Array.isArray(raw)) return []
++  return raw.map(parseNiriWindow).filter((w): w is NiriWindow => w !== null)
++}
++
++export async function niriFocusedWindow(): Promise<NiriWindow | null> {
++  return parseNiriWindow(await niriJson(['focused-window']))
++}
++
++export async function niriWorkspaces(): Promise<NiriWorkspace[]> {
++  const raw = await niriJson(['workspaces'])
++  if (!Array.isArray(raw)) return []
++  return raw.map(parseNiriWorkspace).filter((w): w is NiriWorkspace => w !== null)
++}
++
++export async function niriOutputs(): Promise<NiriOutput[]> {
++  const raw = await niriJson(['outputs'])
++  if (!raw || typeof raw !== 'object') return []
++  return Object.values(raw as Record<string, unknown>)
++    .map(parseNiriOutput)
++    .filter((o): o is NiriOutput => o !== null)
++}
+diff --git a/packages/platform/src/niri/placement.test.ts b/packages/platform/src/niri/placement.test.ts
+new file mode 100644
+index 0000000..2995773
+--- /dev/null
++++ b/packages/platform/src/niri/placement.test.ts
+@@ -0,0 +1,36 @@
++import { describe, expect, it, vi } from 'vitest'
++
++const mock = vi.hoisted(() => ({ exec: vi.fn(async () => ({})) }))
++vi.mock('node:child_process', () => ({ execFile: vi.fn() }))
++vi.mock('node:util', () => ({ promisify: () => mock.exec }))
++
++import { centeredOn, moveFloatingWindow } from './placement'
++import type { NiriOutput } from './policy'
++
++const output = (x: number, y: number, width: number, height: number): NiriOutput => ({
++  name: 'DP-2',
++  logical: { x, y, width, height, scale: 1 },
++  physical: { x, y, width, height },
++})
++
++describe('niri window placement', () => {
++  it('starts a client-positioned window in the middle of the output', () => {
++    // niri floats a window whose client asked for a position and centres it
++    // there, so this is where the window starts before it is moved.
++    expect(centeredOn(output(0, 0, 2560, 1440), { width: 24, height: 24 })).toEqual({ x: 1268, y: 708 })
++    expect(centeredOn(output(0, 0, 2560, 1440), { width: 400, height: 300 })).toEqual({ x: 1080, y: 570 })
++  })
++
++  it('centres on the output the window was created on', () => {
++    expect(centeredOn(output(2560, 0, 2560, 1440), { width: 100, height: 100 })).toEqual({ x: 3790, y: 670 })
++  })
++
++  it('sends a signed, rounded delta to the compositor', async () => {
++    await moveFloatingWindow(42, 100.4, -20.6)
++    expect(mock.exec).toHaveBeenCalledWith(
++      'niri',
++      ['msg', 'action', 'move-floating-window', '--id', '42', '--x', '+100', '--y', '-21'],
++      { timeout: 1000 },
++    )
++  })
++})
+diff --git a/packages/platform/src/niri/placement.ts b/packages/platform/src/niri/placement.ts
+new file mode 100644
+index 0000000..fd14216
+--- /dev/null
++++ b/packages/platform/src/niri/placement.ts
+@@ -0,0 +1,35 @@
++import { execFile } from 'node:child_process'
++import { promisify } from 'node:util'
++import type { NiriOutput } from './policy'
++
++const exec = promisify(execFile)
++
++/** Where niri puts a window whose client asked for a position: floating, and
++ *  centred on the output it was created on.
++ *
++ *  niri decides where a client's window goes - a client cannot place its own
++ *  window - and it reports no position for a floating window either, so this
++ *  is how the tracker knows where a window starts. */
++export function centeredOn(output: NiriOutput, size: { width: number; height: number }): { x: number; y: number } {
++  return {
++    x: Math.round(output.logical.x + (output.logical.width - size.width) / 2),
++    y: Math.round(output.logical.y + (output.logical.height - size.height) / 2),
++  }
++}
++
++/** Move a floating window by a delta.
++ *
++ *  niri's action takes a signed offset rather than an absolute position, so
++ *  the caller has to know where the window is. */
++export async function moveFloatingWindow(id: number, dx: number, dy: number): Promise<void> {
++  await exec(
++    'niri',
++    ['msg', 'action', 'move-floating-window', '--id', String(id), '--x', format(dx), '--y', format(dy)],
++    { timeout: 1000 },
++  )
++}
++
++function format(delta: number): string {
++  const rounded = Math.round(delta)
++  return rounded >= 0 ? `+${rounded}` : String(rounded)
++}
+diff --git a/packages/platform/src/niri/policy.test.ts b/packages/platform/src/niri/policy.test.ts
+new file mode 100644
+index 0000000..2640662
+--- /dev/null
++++ b/packages/platform/src/niri/policy.test.ts
+@@ -0,0 +1,123 @@
++import { describe, expect, it } from 'vitest'
++import { overlayWindowTitle } from '../overlay-identity'
++import { isNiriGameContext, matchNiriWindow, parseNiriOutput, parseNiriWindow, parseNiriWorkspace } from './policy'
++
++const window = (over: Partial<ReturnType<typeof parseNiriWindow>> = {}) => ({
++  id: 1,
++  title: 'Path of Exile',
++  appId: 'steam_app_238960',
++  pid: 10,
++  workspaceId: 7,
++  isFocused: true,
++  isFloating: false,
++  size: { width: 2560, height: 1080 },
++  ...over,
++})
++
++describe('niri IPC parsing', () => {
++  it('keeps the window fields the capture path needs', () => {
++    expect(
++      parseNiriWindow({
++        id: 1232,
++        title: 'Path of Exile',
++        app_id: 'steam_app_238960',
++        pid: 2186,
++        workspace_id: 71,
++        is_focused: false,
++        is_floating: false,
++        layout: {
++          pos_in_scrolling_layout: [1, 1],
++          tile_size: [2560, 1080],
++          window_size: [2560, 1080],
++          window_offset_in_tile: [0, 0],
++          tile_pos_in_workspace_view: null,
++        },
++      }),
++    ).toEqual(window({ id: 1232, pid: 2186, workspaceId: 71, isFocused: false }))
++  })
++
++  it('drops entries the capture path cannot use', () => {
++    expect(parseNiriWindow(null)).toBeNull()
++    expect(parseNiriWindow({ id: 'x', pid: 1, workspace_id: 2, layout: { window_size: [1, 1] } })).toBeNull()
++    expect(parseNiriWindow({ id: 1, pid: 1, workspace_id: 2, layout: {} })).toBeNull()
++  })
++
++  it('reads the logical geometry and scale of an output', () => {
++    expect(
++      parseNiriOutput({
++        name: 'DP-2',
++        logical: { x: 0, y: 0, width: 2560, height: 1440, scale: 1, transform: 'Normal' },
++      }),
++    ).toEqual({
++      name: 'DP-2',
++      logical: { x: 0, y: 0, width: 2560, height: 1440, scale: 1 },
++      physical: { x: 0, y: 0, width: 2560, height: 1440 },
++    })
++    expect(parseNiriOutput({ name: 'DP-2', logical: { x: 0, y: 0, width: 2560 } })).toBeNull()
++  })
++
++  it('reads the pixels of an output, and derives them when they are not reported', () => {
++    expect(
++      parseNiriOutput({
++        name: 'DP-2',
++        physical: { x: 0, y: 0, width: 5120, height: 2880 },
++        logical: { x: 0, y: 0, width: 2560, height: 1440, scale: 2 },
++      }),
++    ).toMatchObject({ physical: { x: 0, y: 0, width: 5120, height: 2880 } })
++    expect(
++      parseNiriOutput({ name: 'DP-2', logical: { x: 0, y: 0, width: 2560, height: 1440, scale: 2 } }),
++    ).toMatchObject({ physical: { x: 0, y: 0, width: 5120, height: 2880 } })
++  })
++
++  it('reads whether a workspace is the one on screen', () => {
++    expect(
++      parseNiriWorkspace({ id: 71, output: 'DP-2', is_active: true, is_focused: false, active_window_id: 12 }),
++    ).toEqual({
++      id: 71,
++      output: 'DP-2',
++      isActive: true,
++      isFocused: false,
++      activeWindowId: 12,
++    })
++    expect(parseNiriWorkspace({ output: 'DP-2' })).toBeNull()
++  })
++})
++
++describe('niri window matching', () => {
++  it('prefers the exact title over a longer one', () => {
++    const windows = [window({ id: 2, title: 'Path of Exile 2' }), window({ id: 1 })]
++    expect(matchNiriWindow(windows, 'Path of Exile')?.id).toBe(1)
++  })
++
++  it('matches a title with trailing whitespace but not a different title', () => {
++    expect(matchNiriWindow([window({ title: 'Path of Exile ' })], 'Path of Exile')?.title).toBe('Path of Exile ')
++    expect(matchNiriWindow([window({ title: 'Path of Exile 2' })], 'Path of Exile')).toBeNull()
++    expect(matchNiriWindow([window({ title: 'Path of Exile (32-bit)' })], 'Path of Exile')).toBeNull()
++  })
++})
++
++describe('niri input ownership', () => {
++  it('allows the focused game', () => {
++    expect(isNiriGameContext(window(), window())).toBe(true)
++  })
++
++  it('allows our overlay on the game workspace', () => {
++    const overlay = window({ id: 2, title: overlayWindowTitle(7) })
++    expect(isNiriGameContext(overlay, window())).toBe(true)
++  })
++
++  it('rejects another instance of the app', () => {
++    const overlay = window({ id: 2, title: `Scalpel Overlay ${process.pid + 1}-7` })
++    expect(isNiriGameContext(overlay, window())).toBe(false)
++  })
++
++  it('rejects our overlay on another workspace', () => {
++    const overlay = window({ id: 2, title: overlayWindowTitle(7), workspaceId: 3 })
++    expect(isNiriGameContext(overlay, window())).toBe(false)
++  })
++
++  it('rejects other applications and missing compositor state', () => {
++    expect(isNiriGameContext(window({ id: 5, pid: 99 }), window())).toBe(false)
++    expect(isNiriGameContext(null, window())).toBe(false)
++  })
++})
+diff --git a/packages/platform/src/niri/policy.ts b/packages/platform/src/niri/policy.ts
+new file mode 100644
+index 0000000..fdc8aff
+--- /dev/null
++++ b/packages/platform/src/niri/policy.ts
+@@ -0,0 +1,139 @@
++import { isOwnOverlayTitle } from '../overlay-identity'
++
++/** A window as niri's IPC reports it.
++ *
++ *  Every position in `layout` is relative: niri lays windows out in columns
++ *  that scroll horizontally, so the IPC says where a window sits inside the
++ *  scrolling layout and the workspace view, never where it sits on screen.
++ *  Only the size is absolute. */
++export interface NiriWindow {
++  id: number
++  title: string
++  appId: string
++  pid: number
++  workspaceId: number
++  isFocused: boolean
++  isFloating: boolean
++  /** Logical size of the window, in niri's own pixels. */
++  size: { width: number; height: number }
++}
++
++export interface NiriWorkspace {
++  id: number
++  output: string
++  /** The workspace is the one shown on its output. */
++  isActive: boolean
++  /** The workspace holds the keyboard focus. */
++  isFocused: boolean
++  activeWindowId: number | null
++}
++
++export interface NiriOutput {
++  name: string
++  logical: { x: number; y: number; width: number; height: number; scale: number }
++  /** The output's own pixels, which a screen grab takes. */
++  physical: { x: number; y: number; width: number; height: number }
++}
++
++function num(value: unknown): number | null {
++  return typeof value === 'number' && Number.isFinite(value) ? value : null
++}
++
++function pair(value: unknown): [number, number] | null {
++  if (!Array.isArray(value) || value.length < 2) return null
++  const x = num(value[0])
++  const y = num(value[1])
++  return x === null || y === null ? null : [x, y]
++}
++
++function rect(value: unknown): { x: number; y: number; width: number; height: number } | null {
++  if (!value || typeof value !== 'object') return null
++  const o = value as Record<string, unknown>
++  const x = num(o.x)
++  const y = num(o.y)
++  const width = num(o.width)
++  const height = num(o.height)
++  if (x === null || y === null || width === null || height === null) return null
++  return { x, y, width, height }
++}
++
++export function parseNiriWindow(raw: unknown): NiriWindow | null {
++  if (!raw || typeof raw !== 'object') return null
++  const o = raw as Record<string, unknown>
++  const id = num(o.id)
++  const pid = num(o.pid)
++  const workspaceId = num(o.workspace_id)
++  const layout = (o.layout ?? {}) as Record<string, unknown>
++  const size = pair(layout.window_size)
++  if (id === null || pid === null || workspaceId === null || !size) return null
++  return {
++    id,
++    title: typeof o.title === 'string' ? o.title : '',
++    appId: typeof o.app_id === 'string' ? o.app_id : '',
++    pid,
++    workspaceId,
++    isFocused: o.is_focused === true,
++    isFloating: o.is_floating === true,
++    size: { width: size[0], height: size[1] },
++  }
++}
++
++export function parseNiriWorkspace(raw: unknown): NiriWorkspace | null {
++  if (!raw || typeof raw !== 'object') return null
++  const o = raw as Record<string, unknown>
++  const id = num(o.id)
++  if (id === null) return null
++  return {
++    id,
++    output: typeof o.output === 'string' ? o.output : '',
++    isActive: o.is_active === true,
++    isFocused: o.is_focused === true,
++    activeWindowId: num(o.active_window_id),
++  }
++}
++
++export function parseNiriOutput(raw: unknown): NiriOutput | null {
++  if (!raw || typeof raw !== 'object') return null
++  const o = raw as Record<string, unknown>
++  const logical = (o.logical ?? {}) as Record<string, unknown>
++  const x = num(logical.x)
++  const y = num(logical.y)
++  const width = num(logical.width)
++  const height = num(logical.height)
++  const scale = num(logical.scale)
++  if (x === null || y === null || width === null || height === null || scale === null) return null
++  // The compositor reports the output's own pixels; without them the logical
++  // rectangle scaled by the output's scale is the same thing.
++  const physical = rect(o.physical) ?? {
++    x: Math.round(x * scale),
++    y: Math.round(y * scale),
++    width: Math.round(width * scale),
++    height: Math.round(height * scale),
++  }
++  return {
++    name: typeof o.name === 'string' ? o.name : '',
++    logical: { x, y, width, height, scale },
++    physical,
++  }
++}
++
++/** Exact title wins, so PoE1's "Path of Exile" never grabs PoE2's "Path of
++ *  Exile 2"; the prefix fallback only matches trailing whitespace. */
++export function matchNiriWindow(windows: NiriWindow[], title: string): NiriWindow | null {
++  const exact = windows.find((w) => w.title === title)
++  if (exact) return exact
++  const prefix = windows.find((w) => w.title.startsWith(title) && w.title.slice(title.length).trim() === '')
++  return prefix ?? null
++}
++
++/** True when the focused window is the game, or Scalpel's own window that
++ *  holds the focus while the game is the active context.
++ *
++ *  Our own windows are recognised by their title, not by their pid: under
++ *  niri every X11 client reports the XWayland host's pid, so a pid check
++ *  cannot tell our windows from the game's or from another application's. */
++export function isNiriGameContext(focused: NiriWindow | null, game: NiriWindow): boolean {
++  if (!focused) return false
++  if (focused.id === game.id) return true
++  return isOwnOverlayTitle(focused.title) && focused.workspaceId === game.workspaceId
++}
+diff --git a/packages/platform/src/niri/session.test.ts b/packages/platform/src/niri/session.test.ts
+new file mode 100644
+index 0000000..3d5089c
+--- /dev/null
++++ b/packages/platform/src/niri/session.test.ts
+@@ -0,0 +1,57 @@
++import { afterEach, describe, expect, it } from 'vitest'
++import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
++import { tmpdir } from 'node:os'
++import { join } from 'node:path'
++import { niriSession, niriSocketPath } from './session'
++import type { PlatformEnv } from '../types'
++
++const env = (vars: Record<string, string | undefined>, platform: NodeJS.Platform = 'linux'): PlatformEnv => ({
++  platform,
++  env: vars,
++  argv: ['scalpel'],
++})
++
++const tempDirs: string[] = []
++function tempDir(): string {
++  const dir = mkdtempSync(join(tmpdir(), 'scalpel-niri-'))
++  tempDirs.push(dir)
++  return dir
++}
++
++afterEach(() => {
++  for (const dir of tempDirs.splice(0)) rmSync(dir, { recursive: true, force: true })
++})
++
++describe('niri session detection', () => {
++  it('recognizes a session from the socket niri exports', () => {
++    expect(niriSession(env({ NIRI_SOCKET: '/run/user/1000/niri.wayland-2' }))).toBe(true)
++  })
++
++  it('finds the session socket in the runtime directory', () => {
++    const dir = tempDir()
++    writeFileSync(join(dir, 'niri.wayland-2'), '')
++    expect(niriSession(env({ XDG_RUNTIME_DIR: dir, XDG_SESSION_ID: '2' }))).toBe(true)
++    expect(niriSession(env({ XDG_RUNTIME_DIR: dir }))).toBe(true)
++  })
++
++  it('ignores a runtime directory without a niri socket', () => {
++    const dir = tempDir()
++    writeFileSync(join(dir, 'wayland-0'), '')
++    expect(niriSession(env({ XDG_RUNTIME_DIR: dir }))).toBe(false)
++  })
++
++  it('ignores the socket on other platforms', () => {
++    expect(niriSession(env({ NIRI_SOCKET: '/run/user/1000/niri.wayland-2' }, 'win32'))).toBe(false)
++  })
++
++  it('has no session without a socket and without a runtime directory', () => {
++    expect(niriSession(env({}))).toBe(false)
++  })
++
++  it('points at the socket niri creates for the session', () => {
++    expect(niriSocketPath(env({ XDG_RUNTIME_DIR: '/run/user/1000', XDG_SESSION_ID: '2' }))).toBe(
++      join('/run/user/1000', 'niri.wayland-2'),
++    )
++    expect(niriSocketPath(env({ XDG_RUNTIME_DIR: '/run/user/1000' }))).toBeNull()
++  })
++})
+diff --git a/packages/platform/src/niri/session.ts b/packages/platform/src/niri/session.ts
+new file mode 100644
+index 0000000..67c2986
+--- /dev/null
++++ b/packages/platform/src/niri/session.ts
+@@ -0,0 +1,37 @@
++import { existsSync, readdirSync } from 'node:fs'
++import { join } from 'node:path'
++import type { PlatformEnv } from '../types'
++
++/** niri exports NIRI_SOCKET to every process it starts, which is what
++ *  distinguishes it from the other Wayland compositors. */
++function niriSocketFromEnv(env: PlatformEnv): string | null {
++  const socket = env.env.NIRI_SOCKET
++  return socket ? socket : null
++}
++
++/** The IPC socket niri creates for the session. */
++export function niriSocketPath(env: PlatformEnv): string | null {
++  const runtimeDir = env.env.XDG_RUNTIME_DIR
++  const sessionId = env.env.XDG_SESSION_ID
++  if (!runtimeDir || !sessionId) return null
++  return join(runtimeDir, `niri.wayland-${sessionId}`)
++}
++
++/** True when this process runs inside a niri session.
++ *
++ *  A process started outside niri's own tree - a desktop entry, a systemd user
++ *  unit - inherits neither NIRI_SOCKET nor the session id, so the runtime
++ *  directory is scanned for niri's socket instead. */
++export function niriSession(env: PlatformEnv): boolean {
++  if (env.platform !== 'linux') return false
++  if (niriSocketFromEnv(env)) return true
++  const runtimeDir = env.env.XDG_RUNTIME_DIR
++  if (!runtimeDir) return false
++  const sessionSocket = niriSocketPath(env)
++  if (sessionSocket && existsSync(sessionSocket)) return true
++  try {
++    return readdirSync(runtimeDir).some((entry) => entry.startsWith('niri.wayland-'))
++  } catch {
++    return false
++  }
++}
+diff --git a/packages/platform/src/niri/tracker.test.ts b/packages/platform/src/niri/tracker.test.ts
+new file mode 100644
+index 0000000..e18f82e
+--- /dev/null
++++ b/packages/platform/src/niri/tracker.test.ts
+@@ -0,0 +1,110 @@
++import { afterEach, beforeEach, expect, it, vi } from 'vitest'
++
++const mock = vi.hoisted(() => ({
++  windows: [] as unknown[],
++  outputs: [] as unknown[],
++  windowsError: null as (Error & { code?: string }) | null,
++  emit: vi.fn(),
++  move: vi.fn(async () => {}),
++  quit: null as null | (() => void),
++}))
++
++vi.mock('electron', () => ({
++  app: {
++    once: vi.fn((event: string, handler: () => void) => {
++      if (event === 'before-quit') mock.quit = handler
++    }),
++  },
++  screen: { getDisplayNearestPoint: () => ({ scaleFactor: 1 }) },
++}))
++vi.mock('electron-overlay-window', () => ({
++  OverlayController: {
++    get targetBounds() {
++      return { x: 0, y: 0, width: 2560, height: 1080 }
++    },
++    events: { emit: mock.emit },
++  },
++}))
++vi.mock('./ipc', () => ({
++  niriWindows: vi.fn(async () => {
++    if (mock.windowsError) throw mock.windowsError
++    return mock.windows
++  }),
++  niriOutputs: vi.fn(async () => mock.outputs),
++}))
++vi.mock('./placement', () => ({
++  centeredOn: vi.fn(() => ({ x: 0, y: 0 })),
++  moveFloatingWindow: mock.move,
++}))
++
++import { overlayWindowTitle } from '../overlay-identity'
++
++const gameWindow = {
++  id: 1232,
++  title: 'Path of Exile',
++  appId: 'steam_app_238960',
++  pid: 2186,
++  workspaceId: 71,
++  isFocused: true,
++  isFloating: false,
++  size: { width: 2560, height: 1080 },
++}
++
++const output = {
++  name: 'DP-2',
++  physical: { x: 0, y: 0, width: 2560, height: 1440 },
++  logical: { x: 0, y: 0, width: 2560, height: 1440, scale: 1 },
++}
++
++beforeEach(() => {
++  vi.resetModules()
++  vi.clearAllMocks()
++  mock.windows = [gameWindow]
++  mock.outputs = [output]
++  mock.windowsError = null
++  mock.quit = null
++})
++
++afterEach(() => {
++  mock.quit?.()
++})
++
++it('follows the game focus through the compositor', async () => {
++  const { attachNiriOverlay } = await import('./tracker')
++  attachNiriOverlay({ id: 1 } as never, ['Path of Exile'])
++  await vi.waitFor(() => expect(mock.emit).toHaveBeenCalledWith('focus'))
++
++  mock.windows = [{ ...gameWindow, isFocused: false }]
++  await vi.waitFor(() => expect(mock.emit).toHaveBeenCalledWith('blur'), { timeout: 3000 })
++})
++
++it('refuses input while the compositor does not answer', async () => {
++  const { attachNiriOverlay, niriInputAllowed } = await import('./tracker')
++  attachNiriOverlay({ id: 1 } as never, ['Path of Exile'])
++  await vi.waitFor(() => expect(niriInputAllowed()).toBe(true))
++
++  mock.windowsError = new Error('compositor gone')
++  await vi.waitFor(() => expect(niriInputAllowed()).toBe(false), { timeout: 3000 })
++})
++
++it('keeps the input gate open when the niri binary is missing', async () => {
++  const error = new Error('spawn niri ENOENT') as Error & { code?: string }
++  error.code = 'ENOENT'
++  mock.windowsError = error
++  const { attachNiriOverlay, niriInputAllowed } = await import('./tracker')
++  attachNiriOverlay({ id: 1 } as never, ['Path of Exile'])
++  await vi.waitFor(() => expect(niriInputAllowed()).toBe(true))
++})
++
++it('places a window that the compositor only lists after the request', async () => {
++  const { attachNiriOverlay, placeOverlay } = await import('./tracker')
++  attachNiriOverlay({ id: 1 } as never, ['Path of Exile'])
++  placeOverlay({ id: 7 } as never, { x: 100, y: 200, width: 24, height: 24 })
++  expect(mock.move).not.toHaveBeenCalled()
++
++  mock.windows = [
++    gameWindow,
++    { ...gameWindow, id: 42, title: overlayWindowTitle(7), isFocused: false, size: { width: 24, height: 24 } },
++  ]
++  await vi.waitFor(() => expect(mock.move).toHaveBeenCalledWith(42, 100, 200), { timeout: 3000 })
++})
+diff --git a/packages/platform/src/niri/tracker.ts b/packages/platform/src/niri/tracker.ts
+new file mode 100644
+index 0000000..ae06149
+--- /dev/null
++++ b/packages/platform/src/niri/tracker.ts
+@@ -0,0 +1,280 @@
++import { app, screen, type BrowserWindow } from 'electron'
++import { OverlayController } from 'electron-overlay-window'
++import { overlayWindowTitle } from '../overlay-identity'
++import { locateTracked, toLogical, toPhysical, type Rect, type TrackerSpace } from './geometry'
++import { niriOutputs, niriWindows } from './ipc'
++import { centeredOn, moveFloatingWindow } from './placement'
++import { isNiriGameContext, matchNiriWindow, type NiriOutput, type NiriWindow } from './policy'
++
++/** How often the compositor is asked who holds the focus. niri publishes no
++ *  focus event stream, so the answer comes from a poll. */
++const POLL_INTERVAL_MS = 400
++/** Without a game window there is nothing to watch. */
++const IDLE_POLL_INTERVAL_MS = 2000
++/** While a placement is waiting for its window, look again soon. */
++const PENDING_POLL_INTERVAL_MS = 50
++/** Backoff after the compositor stopped answering, so a broken session does
++ *  not spawn a process on every tick. */
++const FAILED_POLL_INTERVAL_MS = 5000
++/** How long the output and workspace lists stay good for. They change only
++ *  when the user moves a monitor or a workspace, and they are only needed to
++ *  work out where niri put one of our windows. */
++const LAYOUT_CACHE_MS = 5000
++
++let titles: string[] = []
++let game: NiriWindow | null = null
++/** The game window itself holds the focus. */
++let gameFocused = false
++/** The game is the active context: it holds the focus, or one of our own
++ *  windows does while the game stays the context. */
++let gameContext = false
++/** The last query reached the compositor. */
++let reachable = false
++/** The `niri` binary is not on PATH, so niri's own answers are unavailable. */
++let cliMissing = false
++let polling = false
++let busy = false
++let timer: ReturnType<typeof setTimeout> | undefined
++/** The last window list, so a window can be found by the title it carries. */
++let lastWindows: NiriWindow[] = []
++/** Where niri put each of our windows, in niri's logical pixels. niri reports
++ *  no position for a floating window, so this is what the next move is
++ *  measured from. A window that was unmapped and mapped again gets a new id
++ *  and is placed from scratch. */
++const positions = new Map<number, { x: number; y: number }>()
++/** Placement requests by window title, waiting for the compositor's window
++ *  to show up in a poll. A window is only in the compositor's list once it is
++ *  mapped, and the app asks for the placement right after the show. */
++const pending = new Map<string, { x: number; y: number }>()
++/** The main overlay's BrowserWindow id. Its title carries the same id, which
++ *  is how the compositor's window is found. */
++let mainWindowId: number | null = null
++
++/** The window titles the game is known under. */
++export function getNiriGameTitles(): string[] {
++  return titles
++}
++
++/** Whether input may be sent to the game.
++ *
++ *  Fails closed while the compositor is attached but unreachable: sending
++ *  keys into whatever holds the focus is worse than sending none. Without
++ *  the `niri` binary there is no answer at all, so the X11 tracker's own
++ *  focus state - which still follows the game - keeps gating the input. */
++export function niriInputAllowed(): boolean {
++  if (!polling) return true
++  if (cliMissing) return true
++  if (!reachable) return false
++  return gameContext
++}
++
++function findGame(windows: NiriWindow[]): NiriWindow | null {
++  for (const title of titles) {
++    const match = matchNiriWindow(windows, title)
++    if (match) return match
++  }
++  return null
++}
++
++let cachedOutputs: NiriOutput[] = []
++let cachedOutputsAt = 0
++
++/** The outputs, cached briefly: they change only when the user moves a
++ *  monitor or a workspace. */
++async function layoutOutputs(): Promise<NiriOutput[]> {
++  if (Date.now() - cachedOutputsAt > LAYOUT_CACHE_MS) {
++    cachedOutputs = await niriOutputs()
++    cachedOutputsAt = Date.now()
++  }
++  return cachedOutputs
++}
++
++/** The output a point sits on, in the space the point is counted in. */
++function outputAt(outputs: NiriOutput[], point: { x: number; y: number }, space: TrackerSpace): NiriOutput | null {
++  return (
++    outputs.find((o) => {
++      const area = space === 'logical' ? o.logical : o.physical
++      return point.x >= area.x && point.x < area.x + area.width && point.y >= area.y && point.y < area.y + area.height
++    }) ?? null
++  )
++}
++
++/** The game's tracked rectangle in the output's physical pixels.
++ *
++ *  The tracker counts the X root's pixels and niri its logical ones, so on a
++ *  scaled output the two differ by the output's scale. The game's own size
++ *  says which one the tracker reports. */
++async function gamePhysical(bounds: Rect): Promise<{ x: number; y: number } | null> {
++  if (!game) return null
++  const outputs = await layoutOutputs()
++  const located = locateTracked(bounds, game.size.width, outputs)
++  if (!located) return null
++  const physical = toPhysical(located.output, bounds, located.space)
++  return { x: physical.x, y: physical.y }
++}
++
++/** Move one of our windows onto its target.
++ *
++ *  niri decides where a client's window goes, so the app's own bounds are
++ *  only a request: niri floats the window and centres it on the output
++ *  instead. This walks it from there to where it belongs.
++ *
++ *  The target is in the output's physical pixels; niri moves windows in its
++ *  logical ones, and the two differ by the output's scale. */
++async function applyTarget(win: NiriWindow, target: { x: number; y: number }): Promise<void> {
++  const outputs = await layoutOutputs()
++  const output = outputAt(outputs, target, 'physical')
++  if (!output) return
++  const logical = toLogical(output, { ...target, width: 0, height: 0 }, 'physical')
++  const at = { x: Math.round(logical.x), y: Math.round(logical.y) }
++  let from = positions.get(win.id)
++  if (!from) {
++    // A window niri has just mapped starts centred on the output it was
++    // mapped on, which is the output its target is on: the app only opens an
++    // overlay over the game, and the game is what has the focus at that
++    // moment. Asking the focused output instead would be wrong whenever the
++    // focus moved on between the show and the placement - and the move would
++    // then be off by that monitor's offset, which niri refuses outright.
++    from = centeredOn(output, win.size)
++  }
++  const dx = at.x - from.x
++  const dy = at.y - from.y
++  if (dx === 0 && dy === 0) return
++  await moveFloatingWindow(win.id, dx, dy)
++  positions.set(win.id, at)
++}
++
++/** Put an overlay window where the app wants it.
++ *
++ *  The rectangle is in Electron DIP, which the display's scale factor turns
++ *  into the output's physical pixels; niri moves windows in its logical ones,
++ *  and the placement walks the window there. */
++export function placeOverlay(win: BrowserWindow, rect: { x: number; y: number; width: number; height: number }): void {
++  const display = screen.getDisplayNearestPoint({ x: rect.x + rect.width / 2, y: rect.y + rect.height / 2 })
++  const scale = display.scaleFactor || 1
++  const target = { x: Math.round(rect.x * scale), y: Math.round(rect.y * scale) }
++  const title = overlayWindowTitle(win.id)
++  pending.set(title, target)
++  const known = lastWindows.find((w) => isOverlayWindow(w.title, win.id))
++  if (known) {
++    pending.delete(title)
++    void applyTarget(known, target).catch(() => {})
++    return
++  }
++  // The window was mapped a moment ago and may not be in the last list yet.
++  // Ask now rather than waiting for the next poll, so the ring lands where it
++  // belongs instead of jumping there.
++  void niriWindows()
++    .then((windows) => {
++      const found = windows.find((w) => isOverlayWindow(w.title, win.id))
++      if (!found) return
++      pending.delete(title)
++      return applyTarget(found, target)
++    })
++    .catch(() => {})
++}
++
++/** Whether a compositor window is the one with this id.
++ *
++ *  The renderer sets its own page title, which the naming appends to ours, so
++ *  the window's title carries a suffix: "Scalpel Overlay 12-3: Radial Menu". */
++function isOverlayWindow(title: string, windowId: number): boolean {
++  const expected = overlayWindowTitle(windowId)
++  return title === expected || title.startsWith(`${expected}:`)
++}
++
++function schedule(): void {
++  if (timer) clearTimeout(timer)
++  // A placement that is waiting for its window to appear is worth a quick
++  // retry: the ring should not sit in the wrong place for a whole tick.
++  const interval = !reachable
++    ? FAILED_POLL_INTERVAL_MS
++    : pending.size > 0
++      ? PENDING_POLL_INTERVAL_MS
++      : game
++        ? POLL_INTERVAL_MS
++        : IDLE_POLL_INTERVAL_MS
++  timer = setTimeout(() => {
++    void poll()
++  }, interval)
++}
++
++async function poll(): Promise<void> {
++  if (busy || !polling) return
++  busy = true
++  try {
++    const windows = await niriWindows()
++    reachable = true
++    cliMissing = false
++    lastWindows = windows
++    const nextFocused = windows.find((w) => w.isFocused) ?? null
++    const nextGame = findGame(windows)
++    const nextGameFocused = !!nextGame && nextFocused?.id === nextGame.id
++    game = nextGame
++    gameContext = !!nextGame && isNiriGameContext(nextFocused, nextGame)
++    if (nextGameFocused !== gameFocused) {
++      gameFocused = nextGameFocused
++      // The compositor owns the focus under niri; the X11 tracker only sees
++      // X11 clients, so it cannot tell that the user moved to a native
++      // Wayland application.
++      OverlayController.events.emit(nextGameFocused ? 'focus' : 'blur')
++    }
++    // The main overlay covers the game, and the game moves.
++    const gameBounds = OverlayController.targetBounds
++    const mainId = mainWindowId
++    if (gameBounds?.width && mainId !== null) {
++      const main = windows.find((w) => isOverlayWindow(w.title, mainId))
++      const physical = main ? await gamePhysical(gameBounds) : null
++      if (main && physical) await applyTarget(main, physical).catch(() => {})
++    }
++    // Placement the app asked for while the window was still being mapped.
++    for (const [title, target] of pending) {
++      const win = windows.find((w) => w.title === title || w.title.startsWith(`${title}:`))
++      if (!win) continue
++      pending.delete(title)
++      await applyTarget(win, target).catch(() => {})
++    }
++    // Windows that are gone were unmapped, and niri forgets where they were.
++    const live = new Set(windows.map((w) => w.id))
++    for (const id of [...positions.keys()]) if (!live.has(id)) positions.delete(id)
++  } catch (error) {
++    const wasReachable = reachable
++    reachable = false
++    if ((error as NodeJS.ErrnoException)?.code === 'ENOENT') {
++      if (!cliMissing) {
++        cliMissing = true
++        console.warn('[niri] the niri binary is not on PATH; focus falls back to the X11 tracker')
++      }
++    } else if (wasReachable) {
++      console.warn('[niri] compositor query failed:', String(error))
++    }
++    gameContext = false
++    if (gameFocused) {
++      gameFocused = false
++      OverlayController.events.emit('blur')
++    }
++  } finally {
++    busy = false
++    // A missing binary never appears on its own: stop asking.
++    if (!cliMissing) schedule()
++  }
++}
++
++/** Start following the game through niri's IPC. The X11 tracker keeps
++ *  tracking the window itself; niri answers what X11 cannot see under a
++ *  Wayland compositor - which window has the focus, and which workspace is
++ *  on screen. */
++export function attachNiriOverlay(win: BrowserWindow, titlesToWatch: string[]): void {
++  titles = titlesToWatch
++  mainWindowId = win.id
++  polling = true
++  void poll()
++  app.once('before-quit', () => {
++    polling = false
++    if (timer) clearTimeout(timer)
++  })
++}
++
++export function setNiriTargetTitles(next: string[]): void {
++  titles = next
++}
+diff --git a/packages/platform/src/hyprland/title.test.ts b/packages/platform/src/overlay-identity.test.ts
+similarity index 79%
+rename from packages/platform/src/hyprland/title.test.ts
+rename to packages/platform/src/overlay-identity.test.ts
+index 8862875..6e7e8a9 100644
+--- a/packages/platform/src/hyprland/title.test.ts
++++ b/packages/platform/src/overlay-identity.test.ts
+@@ -1,15 +1,12 @@
+ import type { BrowserWindow } from 'electron'
+ import { expect, it, vi } from 'vitest'
+ 
+-vi.mock('electron', () => ({ app: {}, screen: {} }))
+-vi.mock('electron-overlay-window', () => ({ OverlayController: {} }))
+-
+-import { nameHyprlandOverlay } from './tracker'
++import { nameOverlayWindow } from './overlay-identity'
+ 
+ it('keeps compositor titles unique when annotation windows load or update the same page title', () => {
+   const windows = [1, 2].map((id) => {
+     const win = { id, setTitle: vi.fn(), on: vi.fn() }
+-    nameHyprlandOverlay(win as unknown as BrowserWindow)
++    nameOverlayWindow(win as unknown as BrowserWindow)
+     return win
+   })
+   const titles = () => windows.map((win) => win.setTitle.mock.lastCall![0])
+diff --git a/packages/platform/src/overlay-identity.ts b/packages/platform/src/overlay-identity.ts
+new file mode 100644
+index 0000000..a2c51c9
+--- /dev/null
++++ b/packages/platform/src/overlay-identity.ts
+@@ -0,0 +1,33 @@
++import type { BrowserWindow } from 'electron'
++
++/** The title every Scalpel overlay window carries.
++ *
++ *  Compositors identify our windows by title: under niri every X11 client
++ *  reports the XWayland host's pid, so the pid cannot tell our windows from
++ *  the game's or from another application's. The process id is part of the
++ *  name so that two instances of the app cannot claim each other's windows. */
++export const OVERLAY_TITLE_PREFIX = 'Scalpel Overlay'
++
++/** The title an overlay window carries, which is how the compositor's window
++ *  is found. The process id keeps two instances of the app apart. */
++export function overlayWindowTitle(windowId: number): string {
++  return `${OVERLAY_TITLE_PREFIX} ${process.pid}-${windowId}`
++}
++
++/** Whether a compositor window title names one of this process's overlays. */
++export function isOwnOverlayTitle(title: string): boolean {
++  return title.startsWith(`${OVERLAY_TITLE_PREFIX} ${process.pid}-`)
++}
++
++/** Name an overlay window so the compositor can pick it out.
++ *
++ *  Several plugin windows load the same HTML title, so the window's identity
++ *  is part of the name. */
++export function nameOverlayWindow(win: BrowserWindow): void {
++  const titlePrefix = overlayWindowTitle(win.id)
++  win.setTitle(titlePrefix)
++  win.on('page-title-updated', (event, title) => {
++    event.preventDefault()
++    win.setTitle(`${titlePrefix}: ${title}`)
++  })
++}
+diff --git a/packages/platform/src/platform.test.ts b/packages/platform/src/platform.test.ts
+index 8700967..fcd3313 100644
+--- a/packages/platform/src/platform.test.ts
++++ b/packages/platform/src/platform.test.ts
+@@ -2,6 +2,7 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest'
+ const mock = vi.hoisted(() => ({
+   version: vi.fn(() => '{"tag":"v0.56.0"}'),
+   hyprland: { warpTo: vi.fn(), capture: vi.fn(), compositorFocus: true },
++  niri: { warpTo: vi.fn(), capture: vi.fn(), compositorFocus: false },
+   native: { warpTo: vi.fn(), capture: vi.fn(), compositorFocus: false, activateOverlay: vi.fn(), focusTarget: vi.fn() },
+   controller: { events: { on: vi.fn() }, targetHasFocus: true },
+ }))
+@@ -25,12 +26,23 @@ vi.mock('./native/backend', () => ({
+     windowTracker: { activateOverlay: mock.native.activateOverlay, focusTarget: mock.native.focusTarget },
+   }),
+ }))
++vi.mock('./niri/backend', () => ({
++  createNiriBackend: () => ({
++    traits: { compositorFocus: mock.niri.compositorFocus },
++    cursor: { warpTo: mock.niri.warpTo },
++    capture: { captureGame: mock.niri.capture },
++  }),
++}))
+ 
+ beforeEach(() => {
+   vi.resetModules()
+   vi.clearAllMocks()
+   vi.stubGlobal('process', { ...process, platform: 'linux' })
+   vi.stubEnv('HYPRLAND_INSTANCE_SIGNATURE', 'test')
++  // The runtime directory is where niri's socket lives: an empty one keeps
++  // the selection independent of the machine the suite runs on.
++  vi.stubEnv('XDG_RUNTIME_DIR', '')
++  vi.stubEnv('NIRI_SOCKET', '')
+ })
+ afterEach(() => {
+   vi.unstubAllGlobals()
+@@ -87,3 +99,14 @@ it('routes focus handoffs through the selected backend', async () => {
+   expect(mock.native.activateOverlay).toHaveBeenCalledOnce()
+   expect(mock.native.focusTarget).toHaveBeenCalledOnce()
+ })
++
++it('routes to the niri backend inside a niri session', async () => {
++  vi.stubEnv('HYPRLAND_INSTANCE_SIGNATURE', '')
++  vi.stubEnv('NIRI_SOCKET', '/run/user/1000/niri.wayland-2')
++  const { platform } = await import('./platform')
++  platform().cursor.warpTo({ x: 1, y: 2 })
++  expect(mock.niri.warpTo).toHaveBeenCalledWith({ x: 1, y: 2 })
++  expect(mock.native.warpTo).not.toHaveBeenCalled()
++  expect(platform().id).toBe('niri')
++  expect(mock.version).not.toHaveBeenCalled()
++})
+diff --git a/packages/platform/src/platform.ts b/packages/platform/src/platform.ts
+index d1c9a0b..f698333 100644
+--- a/packages/platform/src/platform.ts
++++ b/packages/platform/src/platform.ts
+@@ -5,6 +5,7 @@ import { isElevated } from './elevation'
+ import { createHyprlandBackend } from './hyprland/backend'
+ import { uiohookInput } from './input'
+ import { createNativeBackend } from './native/backend'
++import { createNiriBackend } from './niri/backend'
+ import { currentEnv, selectBackend } from './select'
+ import type { Backend, BackendId, Platform } from './types'
+ 
+@@ -17,7 +18,9 @@ function active(): { id: BackendId; backend: Backend } {
+   const id = selectBackend(currentEnv(), () =>
+     execFileSync('hyprctl', ['-j', 'version'], { encoding: 'utf8', timeout: 1000 }),
+   )
+-  selected = { id, backend: id === 'hyprland' ? createHyprlandBackend() : createNativeBackend(id) }
++  const backend =
++    id === 'hyprland' ? createHyprlandBackend() : id === 'niri' ? createNiriBackend() : createNativeBackend(id)
++  selected = { id, backend }
+   return selected
+ }
+ 
+@@ -39,6 +42,9 @@ const facade: Platform = {
+     get commandKey() {
+       return backend().traits.commandKey
+     },
++    get captureExcludesOverlays() {
++      return backend().traits.captureExcludesOverlays
++    },
+   },
+   input: uiohookInput,
+   shortcuts: electronShortcuts,
+@@ -66,6 +72,7 @@ const facade: Platform = {
+     overlayWindowOptions: () => backend().windowTracker.overlayWindowOptions(),
+     adoptOverlay: (win) => backend().windowTracker.adoptOverlay(win),
+     beforeOverlayShow: (win, gameTitle) => backend().windowTracker.beforeOverlayShow(win, gameTitle),
++    placeOverlay: (win, rect) => backend().windowTracker.placeOverlay?.(win, rect),
+   }),
+   isElevated,
+ }
+diff --git a/packages/platform/src/select.test.ts b/packages/platform/src/select.test.ts
+index 3fcf8b1..0b7165c 100644
+--- a/packages/platform/src/select.test.ts
++++ b/packages/platform/src/select.test.ts
+@@ -8,6 +8,7 @@ const env = (platform: NodeJS.Platform, vars: Record<string, string> = {}): Plat
+   argv: ['scalpel'],
+ })
+ const hyprland = env('linux', { HYPRLAND_INSTANCE_SIGNATURE: 'abc' })
++const niri = env('linux', { NIRI_SOCKET: '/run/user/1000/niri.wayland-2' })
+ 
+ describe('selectBackend', () => {
+   beforeEach(() => {
+@@ -46,6 +47,16 @@ describe('selectBackend', () => {
+       }),
+     ).toBe('x11')
+   })
++
++  it('selects niri from the socket it exports, without querying a compositor', () => {
++    const version = vi.fn(() => '{"tag":"v0.56.0"}')
++    expect(selectBackend(niri, version)).toBe('niri')
++    expect(version).not.toHaveBeenCalled()
++  })
++
++  it('keeps the X11 tracker when a niri socket leaks in on another platform', () => {
++    expect(selectBackend(env('win32', { NIRI_SOCKET: '/run/user/1000/niri.wayland-2' }), () => '')).toBe('windows')
++  })
+ })
+ 
+ describe('relaunchArgs', () => {
+diff --git a/packages/platform/src/select.ts b/packages/platform/src/select.ts
+index 8d1ac51..070ea7d 100644
+--- a/packages/platform/src/select.ts
++++ b/packages/platform/src/select.ts
+@@ -1,4 +1,5 @@
+ import { hyprlandVersionAtLeast, MIN_HYPRLAND } from './hyprland/policy'
++import { niriSession } from './niri/session'
+ import type { BackendId, PlatformEnv } from './types'
+ 
+ export function currentEnv(): PlatformEnv {
+@@ -22,7 +23,11 @@ export function relaunchArgs(env: PlatformEnv): string[] | null {
+ export function selectBackend(env: PlatformEnv, hyprlandVersion: () => string): BackendId {
+   if (env.platform === 'win32') return 'windows'
+   if (env.platform === 'darwin') return 'macos'
+-  if (env.platform !== 'linux' || !env.env.HYPRLAND_INSTANCE_SIGNATURE) return 'x11'
++  if (env.platform !== 'linux') return 'x11'
++  // niri exports its socket to the processes it starts, which is what tells
++  // it apart from the other Wayland compositors.
++  if (niriSession(env)) return 'niri'
++  if (!env.env.HYPRLAND_INSTANCE_SIGNATURE) return 'x11'
+   try {
+     if (hyprlandVersionAtLeast(hyprlandVersion())) return 'hyprland'
+     console.warn(`[hyprland] older than ${MIN_HYPRLAND.join('.')}; using the X11 overlay tracker`)
+diff --git a/packages/platform/src/types.ts b/packages/platform/src/types.ts
+index c8da867..371df27 100644
+--- a/packages/platform/src/types.ts
++++ b/packages/platform/src/types.ts
+@@ -1,7 +1,7 @@
+ import type { BrowserWindow, BrowserWindowConstructorOptions, NativeImage, Point, Rectangle } from 'electron'
+ 
+ /** The desktop integration selected for this process. */
+-export type BackendId = 'windows' | 'macos' | 'x11' | 'hyprland'
++export type BackendId = 'windows' | 'macos' | 'x11' | 'hyprland' | 'niri'
+ 
+ /** Process facts backend selection depends on. */
+ export interface PlatformEnv {
+@@ -24,6 +24,12 @@ export interface Traits {
+    *  Injected keys also carry only the modifiers this process pressed, never the
+    *  ones the user is holding. */
+   readonly commandKey: boolean
++  /** A screen capture leaves the app's own windows out of the frame.
++   *
++   *  Windows and macOS can mark a window as unrecordable, so a grab of the
++   *  game sees the game and not the ring drawn over it. Everywhere else the
++   *  capture takes what is on screen, which includes our own overlays. */
++  readonly captureExcludesOverlays: boolean
+ }
+ 
+ export interface InputKeyEvent {
+@@ -228,6 +234,13 @@ export interface WindowTracker {
+   adoptOverlay(win: BrowserWindow): void
+   /** Called right before an overlay window is shown over the game. */
+   beforeOverlayShow(win: BrowserWindow, gameTitle: string): void
++  /** Put an overlay window at a screen rectangle, in Electron DIP.
++   *
++   *  Only needed where the compositor decides where a client's window goes:
++   *  the app's own bounds are a request there, and something has to ask the
++   *  compositor for the real position. Optional: backends where the client
++   *  places its own windows ignore it. */
++  placeOverlay?(win: BrowserWindow, rect: { x: number; y: number; width: number; height: number }): void
+ }
+ 
+ export interface Platform {
+diff --git a/src/main/app/lifecycle.test.ts b/src/main/app/lifecycle.test.ts
+new file mode 100644
+index 0000000..cf1be46
+--- /dev/null
++++ b/src/main/app/lifecycle.test.ts
+@@ -0,0 +1,91 @@
++import { afterEach, beforeEach, expect, it, vi } from 'vitest'
++
++const mock = vi.hoisted(() => ({
++  onFocus: null as (() => void) | null,
++  onBlur: null as (() => void) | null,
++  resume: vi.fn(),
++  suspend: vi.fn(),
++  hideAll: vi.fn(),
++  restoreAll: vi.fn(),
++  scalpelFocused: false,
++}))
++
++vi.mock('electron', () => ({ powerMonitor: { on: vi.fn() } }))
++vi.mock('../trade/prices', () => ({ refreshPrices: vi.fn(), invalidatePriceCache: vi.fn() }))
++vi.mock('../trade/trade', () => ({ onRateLimitUpdate: vi.fn() }))
++vi.mock('../online-sync', () => ({ startOnlineSync: vi.fn() }))
++vi.mock('../update/updater', () => ({ initUpdater: vi.fn() }))
++vi.mock('../overlay', () => ({
++  getOverlayWindow: () => null,
++  showOverlay: vi.fn(),
++  setGameFocusHandlers: (onFocus: () => void, onBlur: () => void) => {
++    mock.onFocus = onFocus
++    mock.onBlur = onBlur
++  },
++}))
++vi.mock('../app-window', () => ({ getAppWindow: () => null }))
++vi.mock('../hotkeys', () => ({
++  resumeHotkeysForFocusReturn: mock.resume,
++  suspendHotkeysForFocusAway: mock.suspend,
++}))
++vi.mock('../windowing', () => ({
++  hideAllOnPoeBlur: mock.hideAll,
++  restoreAllOnPoeFocus: mock.restoreAll,
++  isAnyScalpelWindowFocused: () => mock.scalpelFocused,
++}))
++vi.mock('../manifest', () => ({ refreshManifest: vi.fn(async () => {}) }))
++vi.mock('../profiles/profile-settings', () => ({ getProfileBackedSetting: () => 'Standard' }))
++
++import { startLiveServices } from './lifecycle'
++
++beforeEach(() => {
++  vi.useFakeTimers()
++  vi.clearAllMocks()
++  mock.onFocus = null
++  mock.onBlur = null
++  mock.scalpelFocused = false
++  startLiveServices({ store: { get: vi.fn() } as never, installDir: '/tmp/scalpel' })
++  mock.suspend.mockClear()
++})
++
++afterEach(() => {
++  vi.useRealTimers()
++})
++
++it('waits for focus to settle before hiding on blur', () => {
++  mock.onBlur!()
++  expect(mock.hideAll).not.toHaveBeenCalled()
++  vi.advanceTimersByTime(149)
++  expect(mock.hideAll).not.toHaveBeenCalled()
++  vi.advanceTimersByTime(1)
++  expect(mock.suspend).toHaveBeenCalledOnce()
++  expect(mock.hideAll).toHaveBeenCalledOnce()
++})
++
++it('cancels the pending hide when the game takes the focus back', () => {
++  mock.onBlur!()
++  vi.advanceTimersByTime(100)
++  mock.onFocus!()
++  vi.advanceTimersByTime(500)
++  expect(mock.suspend).not.toHaveBeenCalled()
++  expect(mock.hideAll).not.toHaveBeenCalled()
++  expect(mock.resume).toHaveBeenCalledOnce()
++  expect(mock.restoreAll).toHaveBeenCalledOnce()
++})
++
++it('does not hide while a Scalpel window has focus', () => {
++  mock.scalpelFocused = true
++  mock.onBlur!()
++  vi.advanceTimersByTime(500)
++  expect(mock.hideAll).not.toHaveBeenCalled()
++})
++
++it('restarts the wait on repeated blur events', () => {
++  mock.onBlur!()
++  vi.advanceTimersByTime(100)
++  mock.onBlur!()
++  vi.advanceTimersByTime(100)
++  expect(mock.hideAll).not.toHaveBeenCalled()
++  vi.advanceTimersByTime(50)
++  expect(mock.hideAll).toHaveBeenCalledOnce()
++})
+diff --git a/src/main/app/lifecycle.ts b/src/main/app/lifecycle.ts
+index b24b335..37d2489 100644
+--- a/src/main/app/lifecycle.ts
++++ b/src/main/app/lifecycle.ts
+@@ -31,16 +31,36 @@ export interface LiveServicesDeps {
+ export function startLiveServices(deps: LiveServicesDeps): void {
+   const { store } = deps
+ 
++  // The overlay that opens takes the focus from the game, and the game takes
++  // it straight back: the window manager hands a newly mapped window the focus
++  // and the game claims it again a moment later. The tracker sees that as a
++  // blur followed by a focus, and hiding on the blur would close the overlay
++  // that had just opened - the menu would only appear on the second press.
++  //
++  // So the hide waits for the focus to settle: if the game comes back,
++  // nothing happened and the overlays stay. A real focus loss (alt-tab)
++  // never comes back, so it still hides - just a beat later.
++  const BLUR_SETTLE_MS = 150
++  let pendingHide: ReturnType<typeof setTimeout> | null = null
++
+   setGameFocusHandlers(
+     () => {
++      if (pendingHide) {
++        clearTimeout(pendingHide)
++        pendingHide = null
++      }
+       resumeHotkeysForFocusReturn()
+       restoreAllOnPoeFocus()
+       showLiveNotifyCards()
+     },
+     () => {
+       if (isAnyScalpelWindowFocused()) return
+-      suspendHotkeysForFocusAway()
+-      hideAllOnPoeBlur()
++      if (pendingHide) clearTimeout(pendingHide)
++      pendingHide = setTimeout(() => {
++        pendingHide = null
++        suspendHotkeysForFocusAway()
++        hideAllOnPoeBlur()
++      }, BLUR_SETTLE_MS)
+     },
+   )
+ 
+diff --git a/src/main/index.ts b/src/main/index.ts
+index 81078ed..93bf9cb 100644
+--- a/src/main/index.ts
++++ b/src/main/index.ts
+@@ -654,6 +654,10 @@ app.whenReady().then(() => {
+         getInstalledPlugins().find((p) => p.manifest.id === pluginId)?.manifest.iconUrl,
+       ),
+     captureBackdrop: captureRadialBackdrop,
++    // A capture that takes what is on screen would come back with the ring's
++    // own tint in it, so the ring waits for the grab instead of sitting on
++    // top of it. See RadialMenuDeps.captureExcludesOverlays.
++    captureExcludesOverlays: () => platform().traits.captureExcludesOverlays,
+     warpTo: warpCursorTo,
+     focusGame: () => desktop.focusGame(),
+     defer: (fn) => setTimeout(fn, 50),
+diff --git a/src/main/radial-menu.test.ts b/src/main/radial-menu.test.ts
+index 3e3e71c..97d1fb3 100644
+--- a/src/main/radial-menu.test.ts
++++ b/src/main/radial-menu.test.ts
+@@ -335,6 +335,92 @@ describe('backdrop capture', () => {
+     cancelRadialMenu()
+   })
+ 
++  it('waits for the grab before opening when the capture cannot leave the ring out', async () => {
++    // A capture that takes what is on screen would come back with the ring's
++    // own tint in it, and the renderer tints that a second time. So the ring
++    // stays off the screen until the grab is done.
++    let land: (img: RadialBackdropImage | null) => void = () => {}
++    const captureBackdrop = vi.fn(
++      () =>
++        new Promise<RadialBackdropImage | null>((r) => {
++          land = r
++        }),
++    )
++    registerRadialMenuOverlay(makeDeps({ captureBackdrop, captureExcludesOverlays: () => false }))
++    toggleRadialMenu()
++
++    expect(fakeOverlay.show).not.toHaveBeenCalled()
++
++    land(image)
++    await vi.waitFor(() => expect(fakeOverlay.show).toHaveBeenCalledOnce())
++    cancelRadialMenu()
++  })
++
++  it('opens anyway when the grab takes too long', async () => {
++    const captureBackdrop = vi.fn(() => new Promise<RadialBackdropImage | null>(() => {}))
++    registerRadialMenuOverlay(makeDeps({ captureBackdrop, captureExcludesOverlays: () => false }))
++    toggleRadialMenu()
++
++    await vi.waitFor(() => expect(fakeOverlay.show).toHaveBeenCalledOnce(), { timeout: 1000 })
++    cancelRadialMenu()
++  })
++
++  it('shows the ring before the grab when the capture can leave it out', () => {
++    const order: string[] = []
++    fakeOverlay.show.mockImplementationOnce(() => {
++      order.push('show')
++    })
++    const captureBackdrop = vi.fn(async () => {
++      order.push('grab')
++      return null
++    })
++    registerRadialMenuOverlay(makeDeps({ captureBackdrop, captureExcludesOverlays: () => true }))
++    toggleRadialMenu()
++
++    // The ring has to be on screen and protected before the grab starts, or
++    // the capture takes it in.
++    expect(order).toEqual(['show', 'grab'])
++  })
++
++  it('does not reopen the ring when the user closed it while the grab was pending', async () => {
++    let land: (img: RadialBackdropImage | null) => void = () => {}
++    const captureBackdrop = vi.fn(
++      () =>
++        new Promise<RadialBackdropImage | null>((r) => {
++          land = r
++        }),
++    )
++    registerRadialMenuOverlay(makeDeps({ captureBackdrop, captureExcludesOverlays: () => false }))
++    toggleRadialMenu()
++    cancelRadialMenu()
++
++    land(image)
++    await new Promise((resolve) => setTimeout(resolve, 0))
++    expect(fakeOverlay.show).not.toHaveBeenCalled()
++    expect(fakeOverlay.send).not.toHaveBeenCalledWith('radial:open', null)
++  })
++
++  it('does not open a menu that a newer open already replaced', async () => {
++    const lands: Array<(img: RadialBackdropImage | null) => void> = []
++    const captureBackdrop = vi.fn(
++      () =>
++        new Promise<RadialBackdropImage | null>((r) => {
++          lands.push(r)
++        }),
++    )
++    registerRadialMenuOverlay(makeDeps({ captureBackdrop, captureExcludesOverlays: () => false }))
++    toggleRadialMenu()
++    toggleRadialMenu()
++
++    lands[0](image)
++    await new Promise((resolve) => setTimeout(resolve, 0))
++    expect(fakeOverlay.show).not.toHaveBeenCalled()
++
++    lands[1](image)
++    await vi.waitFor(() => expect(fakeOverlay.show).toHaveBeenCalledOnce())
++    cancelRadialMenu()
++  })
++
+   it('releases content protection even when the capture rejects', async () => {
+     const setContentProtection = vi.fn()
+     fakeOverlay.getWindow.mockReturnValue({ setContentProtection } as never)
+diff --git a/src/main/radial-menu.ts b/src/main/radial-menu.ts
+index 62791fa..129c6b3 100644
+--- a/src/main/radial-menu.ts
++++ b/src/main/radial-menu.ts
+@@ -16,6 +16,14 @@ import { generatorOf } from '@shared/regex-remote-generators'
+ import { backfillPresetNames } from './handlers/regex-preset-names'
+ import { registerOnPoeLeave, registerSecondaryOverlay, type SecondaryOverlay } from './windowing'
+ 
++/** How long the ring waits for its backdrop before it opens anyway.
++ *
++ *  The backdrop is a grab of the game, and on the platforms where the capture
++ *  cannot leave our own windows out of the frame the ring has to stay off the
++ *  screen until the grab is done. Waiting longer than this stops a slow or
++ *  broken capture from holding the menu hostage. */
++const BACKDROP_WAIT_MS = 250
++
+ export interface RadialMenuDeps {
+   getSlices: () => RadialSlice[]
+   /** Stored size scale, resolved into the payload at open so the radial window
+@@ -48,6 +56,17 @@ export interface RadialMenuDeps {
+    *  Optional, and allowed to resolve null or reject: the ring falls back to its
+    *  plain tinted disc and the user is none the wiser. */
+   captureBackdrop?: (center: { x: number; y: number }, half: number) => Promise<RadialBackdropResult>
++  /** Whether a screen capture leaves the app's own windows out of the frame.
++   *
++   *  Windows and macOS can mark a window as unrecordable, so a grab of the
++   *  game sees the game and not the ring drawn over it. Everywhere else the
++   *  capture takes what is on screen, ring included - so the ring has to stay
++   *  off the screen until the grab is done, or the frame comes back with the
++   *  ring's own tint baked in and the renderer tints it a second time.
++   *
++   *  Defaults to true, which is the behaviour everywhere the capture can
++   *  exclude the window. */
++  captureExcludesOverlays?: () => boolean
+ }
+ 
+ /** Attach the plugin's own tab icon to a plugin-backed slice. Resolved at open
+@@ -185,36 +204,62 @@ export function toggleRadialMenu(regex?: RegexRing): void {
+     nonce,
+     dev: deps.isDev?.() === true,
+   }
+-  overlay.show()
+-  overlay.send(IPC_CHANNELS.RADIAL.OPEN_EVENT, lastPayload)
+-  if (slices.length) requestBackdrop(center, nonce, regex ? REGEX_RADIAL_BACKDROP_HALF_PX : RADIAL_BACKDROP_HALF_PX)
++  const half = regex ? REGEX_RADIAL_BACKDROP_HALF_PX : RADIAL_BACKDROP_HALF_PX
++  const menu = overlay
++  const show = (): void => {
++    // A newer open or a close moved the menu on while this answer was on its
++    // way; showing now would reopen a menu the user already dismissed.
++    if (nonce !== openSeq || lastPayload === null) return
++    menu.show()
++    menu.send(IPC_CHANNELS.RADIAL.OPEN_EVENT, lastPayload)
++  }
++  if (deps.captureExcludesOverlays?.() !== false) {
++    // The capture leaves our own windows out of the frame, so the ring may be
++    // on screen while the grab runs - but it has to be on screen and
++    // protected before the grab starts, so it is shown first.
++    show()
++    if (slices.length) void requestBackdrop(center, nonce, half)
++    return
++  }
++  // The capture takes what is on screen, and the ring is on screen. So the
++  // ring waits for the grab: a frame that came back with the ring's own tint
++  // baked in would be tinted a second time by the renderer, and the disc
++  // would read as a dark hole instead of glass over the scene.
++  if (!slices.length) {
++    show()
++    return
++  }
++  const backdrop = requestBackdrop(center, nonce, half)
++  if (!backdrop) {
++    show()
++    return
++  }
++  const deadline = new Promise<void>((resolve) => setTimeout(resolve, BACKDROP_WAIT_MS))
++  void Promise.race([backdrop, deadline]).then(show, show)
+ }
+ 
+-/** Kick off the backdrop grab and forget about it. Deliberately NOT awaited by
+- *  the open: a screen capture costs tens of milliseconds and the ring has to be
+- *  under the cursor the instant the hotkey lands, so the image catches up a
+- *  frame or two later and fades in.
++/** Kick off the backdrop grab.
++ *
++ *  The grab is of the whole SCREEN, so it can come back with the ring's own
++ *  tinted disc in it, right where the crop is centred - and the renderer then
++ *  lays a second tint over the first. Compounded that is ~0.8 panel coverage
++ *  under the disc, which is what made the backdrop read as flat grey in game.
+  *
+- *  Content protection is the reason this is not a one-liner. The grab is of the
+- *  whole SCREEN, and by the time it runs this overlay has been shown and has
+- *  painted its own tinted disc right where the crop is centred - so the capture
+- *  came back containing the menu, and the renderer then laid a second tint over
+- *  the first. Compounded that is ~0.8 panel coverage under the disc, which is
+- *  what made the backdrop read as flat grey in game.
++ *  Two ways out, and the caller picks: a content-protected window is excluded
++ *  from screen capture (on Windows via WDA_EXCLUDEFROMCAPTURE, on macOS via
++ *  NSWindowSharingNone), or the ring stays off the screen until the grab is
++ *  done. See RadialMenuDeps.captureExcludesOverlays.
+  *
+- *  A content-protected window is excluded from screen capture (on Windows via
+- *  WDA_EXCLUDEFROMCAPTURE, so the capture sees the game *behind* us rather than
+- *  a hole), which means the fix does not depend on winning a race with our own
+- *  paint. Held for exactly as long as the grab and released in a finally, so a
+- *  capture that throws cannot leave the window permanently unrecordable - and
+- *  the window is only unrecordable for the ~100ms the grab takes, which no
+- *  stream capture will resolve as anything. */
+-function requestBackdrop(center: { x: number; y: number }, nonce: number, half: number): void {
++ *  Content protection is held for exactly as long as the grab and released in a
++ *  finally, so a capture that throws cannot leave the window permanently
++ *  unrecordable - and the window is only unrecordable for the ~100ms the grab
++ *  takes, which no stream capture will resolve as anything. */
++function requestBackdrop(center: { x: number; y: number }, nonce: number, half: number): Promise<void> | null {
+   const capture = deps?.captureBackdrop
+-  if (!capture) return
+-  // Non-null in practice - the caller shows the overlay first, and show()
+-  // creates the window - but a null here just means "no protection available",
+-  // which is the pre-existing behaviour rather than a reason to skip the grab.
++  if (!capture) return null
++  // On the first open the ring may not have been created yet - on the path
++  // that waits for the grab, it is still unmapped - so there may be no window
++  // to protect here. Later opens protect the existing window for the grab.
+   const win = overlay?.getWindow() ?? null
+   const protect = (on: boolean): void => {
+     try {
+@@ -224,7 +269,7 @@ function requestBackdrop(center: { x: number; y: number }, nonce: number, half:
+     }
+   }
+   protect(true)
+-  void capture(center, half)
++  return capture(center, half)
+     .then((res) => {
+       // Two ways to go stale, and both matter: a newer open (nonce moved on)
+       // and a close (lastPayload cleared). Painting the previous menu's game
+diff --git a/src/main/windowing/window.test.ts b/src/main/windowing/window.test.ts
+index 0150290..4459f4a 100644
+--- a/src/main/windowing/window.test.ts
++++ b/src/main/windowing/window.test.ts
+@@ -5,6 +5,7 @@ const mock = vi.hoisted(() => ({
+   release: vi.fn(),
+   construct: vi.fn(),
+   beforeShow: vi.fn(),
++  placeOverlay: vi.fn(),
+   compositorFocus: true,
+ }))
+ vi.mock('../desktop', () => ({ desktop: { applyInteraction: mock.apply, releaseOverlay: mock.release } }))
+@@ -15,7 +16,12 @@ vi.mock('@scalpel/platform', () => ({
+         return mock.compositorFocus
+       },
+     },
+-    windowTracker: { overlayWindowOptions: () => ({}), adoptOverlay: vi.fn(), beforeOverlayShow: mock.beforeShow },
++    windowTracker: {
++      overlayWindowOptions: () => ({}),
++      adoptOverlay: vi.fn(),
++      beforeOverlayShow: mock.beforeShow,
++      placeOverlay: mock.placeOverlay,
++    },
+   }),
+ }))
+ vi.mock('../game-state', () => ({ getPoeVersion: () => 2 }))
+@@ -128,10 +134,14 @@ it.each(['linux', 'win32'])('uses native hiding only on Linux without compositor
+   win.show()
+   expect(win.isVisible()).toBe(true)
+   expect(mock.apply).toHaveBeenLastCalledWith(win, 'panel')
+-  if (platform === 'linux') expect(win.setBounds).toHaveBeenLastCalledWith(win.getBounds())
++  if (platform === 'linux') {
++    expect(win.setBounds).toHaveBeenLastCalledWith(win.getBounds())
++    expect(mock.placeOverlay).toHaveBeenCalledWith(win, { x: 200, y: 300, width: 400, height: 500 })
++  }
+   if (platform === 'win32') {
+     expect(win.moveTop).not.toHaveBeenCalled()
+     expect(win.setBounds).not.toHaveBeenCalled()
++    expect(mock.placeOverlay).not.toHaveBeenCalled()
+   }
+ })
+ 
+diff --git a/src/main/windowing/window.ts b/src/main/windowing/window.ts
+index 5fd9b62..6daa250 100644
+--- a/src/main/windowing/window.ts
++++ b/src/main/windowing/window.ts
+@@ -94,7 +94,12 @@ function installOpacityHideShow(win: BrowserWindow, interaction: () => OverlayIn
+     origShowInactive()
+     // Reapply the current bounds after mapping so window-manager placement
+     // cannot replace the user's position. Includes game moves while hidden.
+-    if (bounds) win.setBounds(bounds)
++    if (bounds) {
++      win.setBounds(bounds)
++      // Some compositors decide where a client's window goes, so the bounds
++      // above are only a request there. Ask the platform to place it for real.
++      platform().windowTracker.placeOverlay?.(win, bounds)
++    }
+     // Restack after Linux remaps the native window. Fullscreen layering is
+     // handled by the X11 transient relationship, not by raising alone.
+     if (process.platform === 'linux') win.moveTop()
