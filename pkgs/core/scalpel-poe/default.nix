@@ -23,13 +23,13 @@
 }:
 
 let
-  version = "1.1.1-rc2-unstable-2026-12-28";
+  version = "1.1.1-rc4-unstable-2026-12-30";
 
   src = fetchFromGitHub {
     owner = "scalpelpoe";
     repo = "scalpel";
-    rev = "0e4b2e965b01c9226e57b47c188269132b287fba";
-    hash = "sha256-JkW/GWRWuQ3/Nmh3hhLV2wjnKGx9tq62uWDOHBwSrSs=";
+    rev = "c026b48a45e297f6efe8ea07ad44ef815551c5c6";
+    hash = "sha256-UPx5DxQ8PHNs//9qd0XZ2Dk6Nr97MdtXshry73wx2a8=";
   };
 
   electron =
@@ -60,7 +60,7 @@ buildNpmPackage {
   pname = "scalpel-poe";
   inherit version src;
 
-  npmDepsHash = "sha256-G39KtSgB0RY5ZIaeRv9STRsCQCXvkCjSByj7IAZbNc8=";
+  npmDepsHash = "sha256-8zUgrzJMD3qVIQCxEpqBh47UMaM6UbrgCW8ZYRiJzI0=";
   makeCacheWritable = true;
   nodejs = nodejs_22;
 
@@ -157,7 +157,7 @@ buildNpmPackage {
   meta = {
     description = "Path of Exile overlay for price checking, filter editing and more";
     homepage = "https://github.com/scalpelpoe/scalpel";
-    changelog = "https://github.com/scalpelpoe/scalpel/releases/tag/v1.1.1-rc2";
+    changelog = "https://github.com/scalpelpoe/scalpel/releases/tag/v1.1.1-rc4";
     license = lib.licenses.agpl3Only;
     sourceProvenance = with lib.sourceTypes; [
       fromSource

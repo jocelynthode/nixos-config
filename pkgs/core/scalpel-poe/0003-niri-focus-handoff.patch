@@ -1,51 +1,11 @@
---- a/packages/platform/src/native/backend.ts
-+++ b/packages/platform/src/native/backend.ts
-@@ -26,7 +26,7 @@
-  *  native `xcb_set_input_focus` so the XWM does not bounce focus back and fire
+--- a/packages/platform/src/overlay-window-backend.ts
++++ b/packages/platform/src/overlay-window-backend.ts
+@@ -58,7 +58,7 @@
   *  an Electron blur that hides the overlay; publishing `_NET_ACTIVE_WINDOW`
-  *  alone releases Wine's fullscreen pointer grab. */
+  *  alone releases Wine's fullscreen pointer grab. Only the page gets focus
+  *  there, and an X keyboard grab brings it the keys while it wants them. */
 -function x11FocusHandoff(): Pick<
 +export function x11FocusHandoff(): Pick<
    WindowTracker,
-   'attach' | 'setTargetTitles' | 'activateOverlay' | 'focusTarget' | 'overlayActive'
- > {
---- a/packages/platform/src/niri/backend.ts
-+++ b/packages/platform/src/niri/backend.ts
-@@ -1,7 +1,8 @@
- import { screen } from 'electron'
--import { OVERLAY_WINDOW_OPTS, OverlayController } from 'electron-overlay-window'
-+import { OVERLAY_WINDOW_OPTS } from 'electron-overlay-window'
- import { controllerTracker } from '../controller'
- import { x11GameBounds } from '../native/bounds'
-+import { x11FocusHandoff } from '../native/backend'
- import { makeOverrideRedirect } from '../native/x11-override'
- import { x11PointerRoot } from '../native/x11-pointer'
- import { linkX11Transient } from '../native/x11-transient'
-@@ -30,6 +31,7 @@
-  *  - which window holds the focus and which workspace is on screen - and
-  *  `grim` captures the game without a screen-sharing picker. */
- export function createNiriBackend(): Backend {
-+  const handoff = x11FocusHandoff()
-   return {
-     traits: { compositorFocus: false, dipCoordinates: false, commandKey: false, captureExcludesOverlays: false },
-     capture: { captureGame: captureNiriGame, gameWindowSource: electronGameWindowSource },
-@@ -42,14 +44,17 @@
-       gameBounds: () => x11GameBounds(),
-       attach: (win, titles) => {
-         attachNiriOverlay(win, titles)
--        OverlayController.attachByTitles(win, titles)
-+        handoff.attach(win, titles)
-       },
-       setTargetTitles: (titles) => {
-         setNiriTargetTitles(titles)
--        OverlayController.setTargetTitles(titles)
-+        handoff.setTargetTitles(titles)
-       },
-       focusOverlay: (win) => win.focus(),
-       inputAllowed: niriInputAllowed,
-+      overlayActive: handoff.overlayActive,
-+      activateOverlay: handoff.activateOverlay,
-+      focusTarget: handoff.focusTarget,
-       overlayWindowOptions: () => ({ ...OVERLAY_WINDOW_OPTS }),
-       placeOverlay: (win, rect) => placeOverlay(win, rect),
-       adoptOverlay: (win) => {
+   | 'attach'
+   | 'setTargetTitles'
