@@ -70,6 +70,8 @@ in
                 ];
                 margin_edge = 5;
                 margin_ends = 12;
+                reserve_space = false;
+                thickness = 34;
                 start = [
                   "workspaces"
                   "cpu"

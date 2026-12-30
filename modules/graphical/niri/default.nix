@@ -189,6 +189,9 @@ in
                 };
                 layout = {
                   gaps = 12;
+                  struts = {
+                    top = 39;
+                  };
                   border = {
                     active = {
                       color = config.lib.stylix.colors.withHashtag.base0E;
